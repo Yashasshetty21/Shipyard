@@ -1,0 +1,16 @@
+{
+  "name": "shipyard",
+  "version": "0.1.0",
+  "description": "A tiny self-hosted PaaS: git push, it builds, it runs, it gets a URL.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0"
+  }
+}
