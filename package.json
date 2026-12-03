@@ -1,14 +1,32 @@
 {
   "name": "shipyard",
-  "version": "0.1.0",
-  "description": "A tiny self-hosted PaaS: git push, it builds, it runs, it gets a URL.",
+  "version": "0.2.0",
+  "description": "A self-hosted PaaS that fixes itself and sleeps when idle: git push, it builds, it runs, it gets a URL.",
   "type": "module",
+  "bin": {
+    "shipyard": "bin/shipyard.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "public",
+    "deploy",
+    "examples",
+    "README.md",
+    "DEPLOY.md",
+    ".env.example"
+  ],
   "scripts": {
     "start": "node src/server.js"
   },
   "engines": {
     "node": ">=20"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yashasshetty21/Shipyard.git"
+  },
+  "keywords": ["paas", "self-hosted", "deploy", "heroku", "devops", "scale-to-zero", "ai"],
   "license": "MIT",
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0"

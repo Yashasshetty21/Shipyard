@@ -1,0 +1,17 @@
+[Unit]
+Description=Shipyard self-hosted PaaS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shipyard
+WorkingDirectory=/home/shipyard/shipyard
+# Settings and secrets are read from /home/shipyard/shipyard/.env
+ExecStart=/usr/bin/node src/server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

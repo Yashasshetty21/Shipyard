@@ -6,6 +6,24 @@
 
 The core is pure Node.js and git. The AI doctor works with **Google Gemini (free tier, no extra packages)** or **Anthropic Claude** (paid, adds `@anthropic-ai/sdk`).
 
+## 🚀 Try it in one command
+
+**On your laptop** (needs Node.js 20+ and git):
+
+```bash
+npx github:Yashasshetty21/Shipyard
+```
+
+Then open **http://localhost:8080**. Your apps appear at `http://<name>.localhost:8080`. Data is kept in `~/.shipyard`. Run `npx github:Yashasshetty21/Shipyard --help` for options such as `--port`.
+
+**On your own server** (Ubuntu/Debian, with your domain and automatic HTTPS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Yashasshetty21/Shipyard/main/deploy/install.sh | bash
+```
+
+It asks for your dashboard domain, apps domain and a password, checks your DNS, and sets up everything else. Prefer to read it first? See [deploy/install.sh](deploy/install.sh) and the step-by-step [DEPLOY.md](DEPLOY.md).
+
 ## What makes it different
 
 ### 💤 Scale to zero
@@ -47,15 +65,18 @@ remote: ==> ✔ Live at http://hello.localhost:8080 in 8.0s
 - **Environment variables**: edited in the dashboard and applied with a zero-downtime restart
 - **Survives reboots**: apps that were running come back up when Shipyard starts
 
-## Run it
+## Run it from a clone (for development)
 
 Requires Node 20+ and git.
 
 ```bash
+git clone https://github.com/Yashasshetty21/Shipyard.git
+cd Shipyard
+npm install
 npm start
 ```
 
-Open **http://localhost:8080**.
+Open **http://localhost:8080**. When run this way, data is kept in `./data` and settings in `./.env`.
 
 ### Turn on the AI deploy doctor (optional)
 
@@ -109,11 +130,25 @@ Your app must listen on `process.env.PORT`.
 | `src/logs.js` | Log bus (ring buffer, subscribers, file persistence) |
 | `public/` | Dashboard (vanilla JS, no build step) |
 
+## Put it on the internet
+
+Shipyard can run on a real server with your own domain, automatic HTTPS (via Caddy) and a password-protected dashboard:
+
+```
+https://shipyard.yourdomain.com      → dashboard
+https://<app>.apps.yourdomain.com    → your apps
+```
+
+**[DEPLOY.md](DEPLOY.md)** walks through it step by step: a free Oracle Cloud VM or any $5 VPS, two DNS records, and a single setup script.
+
 ## Security notes
 
 Shipyard runs code from git repos directly on this machine. It is meant for your own projects.
 
-- It listens on loopback only (`127.0.0.1` / `::1`)
+- It listens on loopback only (`127.0.0.1` / `::1`); on a server, Caddy is the only thing exposed
+- In public mode the dashboard requires a password (Shipyard refuses to start without one), logins are rate limited, and sessions are signed HttpOnly/Secure cookies
+- HTTPS certificates are only issued for the dashboard and apps that exist
+- Deployed apps never receive Shipyard's own secrets (password, AI keys)
 - Requests with an unexpected Host header are rejected, which blocks DNS rebinding
 - API writes require an `x-shipyard: 1` header, so other websites can't trigger deploys (CSRF)
 - AI patches can only write repo-relative paths (never `.git`, `node_modules` or anything outside the checkout), at most 5 files, and every fix is a normal git commit you can inspect or roll back
@@ -123,6 +158,6 @@ Shipyard runs code from git repos directly on this machine. It is meant for your
 
 - [ ] Docker runtime (isolation, any language)
 - [ ] CPU and memory graphs per app
-- [ ] Custom domains and automatic HTTPS
+- [x] Custom domains and automatic HTTPS
 - [ ] GitHub webhooks
-- [ ] Login for the dashboard
+- [x] Login for the dashboard

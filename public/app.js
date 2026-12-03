@@ -22,6 +22,7 @@ async function api(method, url, body) {
     headers: { 'content-type': 'application/json', 'x-shipyard': '1' },
     body: body ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 401) { location.href = '/login'; throw new Error('Signed out'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
@@ -69,7 +70,18 @@ function pill(app) {
 }
 
 let info = { ai: { enabled: false, reason: '' } };
-const infoReady = api('GET', '/api/info').then((r) => { info = r; }).catch(() => {});
+const infoReady = api('GET', '/api/info').then((r) => {
+  info = r;
+  if (r.auth) {
+    $('#conn').after(h('button', {
+      class: 'btn sm',
+      onclick: async () => {
+        await fetch('/logout', { method: 'POST', headers: { 'x-shipyard': '1' } });
+        location.href = '/login';
+      },
+    }, 'Sign out'));
+  }
+}).catch(() => {});
 
 // ---------------------------------------------------------------- log terminals
 
@@ -179,7 +191,7 @@ function emptyState() {
     h('div', { class: 'steps' },
       h('div', {}, h('b', {}, '1. Create'), 'name your app'),
       h('div', {}, h('b', {}, '2. Push'), 'Git URL or git push'),
-      h('div', {}, h('b', {}, '3. Live'), 'name.localhost:8080')),
+      h('div', {}, h('b', {}, '3. Live'), info.public ? `name.${info.domain}` : 'name.localhost:8080')),
     h('button', { class: 'btn primary', onclick: newAppModal }, 'Create an app'));
 }
 
@@ -198,7 +210,7 @@ function newAppModal() {
   overlay.append(h('form', { class: 'modal', onsubmit: submit },
     h('h2', {}, 'New app'),
     h('p', { class: 'muted' }, 'Leave the repo empty to deploy with git push instead.'),
-    h('label', { class: 'field' }, h('span', {}, 'Name — becomes name.localhost'), name),
+    h('label', { class: 'field' }, h('span', {}, `Name — becomes name.${info.public ? info.domain : 'localhost'}`), name),
     h('label', { class: 'field' }, h('span', {}, 'Git repository'), repo),
     h('label', { class: 'field' }, h('span', {}, 'Branch'), branch),
     h('div', { class: 'row', style: 'justify-content:flex-end' },

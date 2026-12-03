@@ -6,7 +6,8 @@ import net from 'node:net';
 import { spawn, spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { db, save } from './store.js';
-import { DATA_DIR, PORT, appUrl } from './config.js';
+import { DATA_DIR, PORT, SSH_TARGET, appUrl } from './config.js';
+import { INTERNAL_TOKEN } from './auth.js';
 import * as logs from './logs.js';
 import { emitChange } from './events.js';
 import * as ai from './ai.js';
@@ -165,9 +166,12 @@ function detect(dir) {
   throw new Error('Could not detect the app type. Add a package.json, requirements.txt, Procfile or index.html.');
 }
 
+// Shipyard's own secrets must never leak into the apps it runs.
+const PRIVATE_ENV = /^(SHIPYARD_|ANTHROPIC_|GEMINI_|GOOGLE_API_KEY$)/i;
+
 function envFor(app, d, port) {
-  const env = { ...process.env, ...app.env, GIT_TERMINAL_PROMPT: '0' };
-  delete env.SHIPYARD_PORT;
+  const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !PRIVATE_ENV.test(k)));
+  const env = { ...base, ...app.env, GIT_TERMINAL_PROMPT: '0' };
   delete env.PORT;
   if (d.venv) {
     const bin = path.join(d.dir, '.venv', IS_WIN ? 'Scripts' : 'bin');
@@ -627,9 +631,18 @@ while read oldrev newrev ref; do
   branch="\${ref#refs/heads/}"
 done
 [ -z "$branch" ] && exit 0
-curl -sSN -X POST -H "x-shipyard: 1" "http://127.0.0.1:${PORT}/api/apps/${name}/deploy?source=push&branch=$branch&stream=1" \\
+curl -sSN -X POST -H "x-shipyard: 1" -H "x-shipyard-token: ${INTERNAL_TOKEN}" \\
+  "http://127.0.0.1:${PORT}/api/apps/${name}/deploy?source=push&branch=$branch&stream=1" \\
   || echo "Shipyard: could not reach the server on port ${PORT}. Is it running?"
 `;
+
+/** (Re)write an app's push hook, e.g. after the port, token or install folder changed. */
+async function writeHook(name) {
+  const hooks = path.join(repoPath(name), 'hooks');
+  if (!fs.existsSync(repoPath(name))) return;
+  await fsp.mkdir(hooks, { recursive: true });
+  await fsp.writeFile(path.join(hooks, 'post-receive'), hookScript(name), { mode: 0o755 });
+}
 
 export async function createApp({ name, repo = '', branch = '' } = {}) {
   name = String(name || '').trim().toLowerCase();
@@ -643,7 +656,7 @@ export async function createApp({ name, repo = '', branch = '' } = {}) {
   await fsp.rm(bare, { recursive: true, force: true });
   await exec('git', ['init', '--bare', '-b', 'main', bare]);
   await exec('git', ['-C', bare, 'config', 'core.longpaths', 'true']);
-  await fsp.writeFile(path.join(bare, 'hooks', 'post-receive'), hookScript(name), { mode: 0o755 });
+  await writeHook(name);
 
   const app = {
     name, repo: String(repo).trim(), branch: String(branch).trim(), env: {},
@@ -715,7 +728,9 @@ export function serialize(app) {
     currentDeploy: app.currentDeploy,
     createdAt: app.createdAt,
     url: appUrl(app.name),
-    pushUrl: repoPath(app.name).replace(/\\/g, '/'),
+    pushUrl: SSH_TARGET
+      ? `${SSH_TARGET}:${repoPath(app.name).replace(/\\/g, '/')}`
+      : repoPath(app.name).replace(/\\/g, '/'),
     proc: p ? { port: p.port, pid: p.child.pid, startedAt: p.startedAt, restarts: p.restarts } : null,
     deploys: app.deploys.map(publicDeploy),
   };
@@ -724,6 +739,7 @@ export function serialize(app) {
 /** On server start: clean up interrupted deploys and bring apps back up. */
 export function boot() {
   for (const app of Object.values(db.apps)) {
+    writeHook(app.name).catch(() => {});
     for (const d of app.deploys) {
       d.dir = path.join(BUILDS_DIR, app.name, d.id); // stays correct if the project folder moved
       if (d.status === 'building' || d.status === 'starting') {

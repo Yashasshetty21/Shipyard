@@ -6,7 +6,8 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PORT, DATA_DIR } from './config.js';
+import { PORT, DATA_DIR, DOMAIN, DASHBOARD_HOST, PUBLIC_MODE, dashboardUrl } from './config.js';
+import * as auth from './auth.js';
 import { db, flush } from './store.js';
 import { MIME } from './mime.js';
 import * as D from './deployer.js';
@@ -15,12 +16,24 @@ import { events } from './events.js';
 import { aiStatus } from './ai.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
-const DASHBOARD_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', 'shipyard.localhost']);
+const DASHBOARD_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', 'shipyard.localhost', DASHBOARD_HOST].filter(Boolean));
 
 function hostname(req) {
   const h = String(req.headers.host || '').toLowerCase();
   return h.startsWith('[') ? h.slice(0, h.indexOf(']') + 1) : h.split(':')[0];
 }
+
+/** "hello.apps.example.com" or "hello.localhost" -> "hello"; anything else -> null. */
+function appNameFromHost(host) {
+  if (DOMAIN && host.endsWith(`.${DOMAIN}`)) {
+    const sub = host.slice(0, -(DOMAIN.length + 1));
+    return /^[a-z0-9-]+$/.test(sub) ? sub : null;
+  }
+  const local = host.match(/^([a-z0-9-]+)\.localhost$/)?.[1];
+  return local && local !== 'shipyard' ? local : null;
+}
+
+const isLoopback = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
 
 // ---------------------------------------------------------------- helpers
 
@@ -64,7 +77,7 @@ function page(res, status, title, body) {
   res.end(`<!doctype html><meta charset="utf-8"><title>${title}</title>
 <style>body{font:16px system-ui,sans-serif;background:#0b0d12;color:#e6e8ee;display:grid;place-items:center;height:100vh;margin:0}
 div{text-align:center;max-width:420px}h1{font-size:22px;margin:0 0 8px}p{color:#8b93a7}a{color:#a28bff}</style>
-<div><h1>${title}</h1><p>${body}</p><p><a href="http://localhost:${PORT}">Open the Shipyard dashboard</a></p></div>`);
+<div><h1>${title}</h1><p>${body}</p><p><a href="${dashboardUrl()}">Open the Shipyard dashboard</a></p></div>`);
 }
 
 function serveStatic(res, pathname) {
@@ -102,7 +115,7 @@ async function proxy(name, req, res) {
     ...req.headers,
     'x-forwarded-for': req.socket.remoteAddress,
     'x-forwarded-host': req.headers.host,
-    'x-forwarded-proto': 'http',
+    'x-forwarded-proto': isLoopback(req) && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http',
   };
   const upstream = http.request({ host: '127.0.0.1', port, method: req.method, path: req.url, headers }, (up) => {
     const out = { ...up.headers };
@@ -119,7 +132,7 @@ async function proxy(name, req, res) {
 
 /** WebSocket (and any other Upgrade) passthrough. */
 async function proxyUpgrade(req, socket, head) {
-  const name = hostname(req).match(/^([a-z0-9-]+)\.localhost$/)?.[1];
+  const name = appNameFromHost(hostname(req));
   if (!name || !db.apps[name]) return socket.destroy();
   const release = D.trackConnection(name); // an open websocket keeps the app awake
   socket.on('close', release);
@@ -148,7 +161,9 @@ async function api(req, res, url) {
   // approve, so this blocks other websites from driving the API (CSRF).
   if (m !== 'GET' && req.headers['x-shipyard'] !== '1') throw new D.HttpError(403, 'Missing x-shipyard header');
 
-  if (p === '/api/info' && m === 'GET') return sendJson(res, 200, { ai: aiStatus(), port: PORT });
+  if (p === '/api/info' && m === 'GET') {
+    return sendJson(res, 200, { ai: aiStatus(), port: PORT, auth: auth.AUTH_ENABLED, public: PUBLIC_MODE, domain: DOMAIN || 'localhost' });
+  }
   if (p === '/api/apps' && m === 'GET') return sendJson(res, 200, Object.values(db.apps).map(D.serialize));
   if (p === '/api/apps' && m === 'POST') return sendJson(res, 201, D.serialize(await D.createApp(await readBody(req))));
   if (p === '/api/events' && m === 'GET') {
@@ -213,14 +228,52 @@ async function api(req, res, url) {
 
 async function onRequest(req, res) {
   const host = hostname(req);
-  const sub = host.match(/^([a-z0-9-]+)\.localhost$/)?.[1];
-  if (sub && sub !== 'shipyard') return proxy(sub, req, res);
+  const url = new URL(req.url, 'http://localhost');
 
-  // Only answer to local hostnames (blocks DNS-rebinding attacks).
+  // Caddy asks this before getting an HTTPS certificate for a hostname ("on-demand TLS"),
+  // so certificates are only issued for the dashboard and apps that actually exist.
+  if (url.pathname === '/api/caddy/ask' && isLoopback(req)) {
+    const domain = String(url.searchParams.get('domain') || '').toLowerCase();
+    const name = appNameFromHost(domain);
+    const known = domain === DASHBOARD_HOST || (name && db.apps[name]);
+    res.writeHead(known ? 200 : 404);
+    return res.end();
+  }
+
+  const sub = appNameFromHost(host);
+  if (sub) return proxy(sub, req, res);
+
+  // Only answer to known hostnames (blocks DNS-rebinding attacks).
   if (!DASHBOARD_HOSTS.has(host)) { res.writeHead(403); return res.end('Forbidden host'); }
 
-  const url = new URL(req.url, 'http://localhost');
   try {
+    if (url.pathname === '/login') {
+      if (req.method === 'GET') {
+        if (!auth.AUTH_ENABLED || auth.isAuthenticated(req)) { res.writeHead(302, { location: '/' }); return res.end(); }
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        return res.end(auth.LOGIN_PAGE);
+      }
+      if (req.method === 'POST') {
+        if (req.headers['x-shipyard'] !== '1') throw new D.HttpError(403, 'Missing x-shipyard header');
+        const { password } = await readBody(req);
+        const result = auth.login(req, password);
+        if (!result.ok) return sendJson(res, result.status, { error: result.error });
+        res.setHeader('set-cookie', result.setCookie);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    if (url.pathname === '/logout' && req.method === 'POST') {
+      res.setHeader('set-cookie', auth.logoutCookie(req));
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // Everything else on the dashboard host needs a session (or the git hook's internal token).
+    if (!auth.isAuthenticated(req)) {
+      if (url.pathname.startsWith('/api/')) throw new D.HttpError(401, 'Sign in required');
+      res.writeHead(302, { location: '/login' });
+      return res.end();
+    }
+
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     if (req.method === 'GET') return serveStatic(res, url.pathname);
     throw new D.HttpError(405, 'Method not allowed');
@@ -240,14 +293,17 @@ for (const host of hosts) {
   server.on('upgrade', proxyUpgrade);
   server.on('error', (e) => {
     if (host === '::1' && e.code === 'EADDRNOTAVAIL') return; // no IPv6, fine
-    console.error(`Could not listen on ${host}:${PORT}: ${e.message}`);
+    console.error(e.code === 'EADDRINUSE'
+      ? `\n  Port ${PORT} is already in use. Stop whatever is using it, or pick another port: shipyard --port 8081\n`
+      : `Could not listen on ${host}:${PORT}: ${e.message}`);
     process.exit(1);
   });
   server.listen(PORT, host, () => {
     if (++listening === 1) {
       console.log(`\n  ⛵ Shipyard is running\n`);
-      console.log(`  Dashboard   http://localhost:${PORT}`);
-      console.log(`  Apps        http://<name>.localhost:${PORT}`);
+      console.log(`  Dashboard   ${dashboardUrl()}${PUBLIC_MODE ? ` (internally http://127.0.0.1:${PORT})` : ''}`);
+      console.log(`  Apps        ${PUBLIC_MODE ? `https://<name>.${DOMAIN}` : `http://<name>.localhost:${PORT}`}`);
+      console.log(`  Login       ${auth.AUTH_ENABLED ? 'password required' : 'off (local mode)'}`);
       console.log(`  Data        ${DATA_DIR}\n`);
       D.boot();
     }

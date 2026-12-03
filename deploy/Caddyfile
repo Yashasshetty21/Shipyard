@@ -1,0 +1,22 @@
+# Caddy terminates HTTPS and forwards everything to Shipyard on 127.0.0.1:8080.
+# setup.sh replaces {{DASHBOARD_HOST}} and installs this as /etc/caddy/Caddyfile.
+{
+	# Certificates for app subdomains are issued on demand, but only for names
+	# Shipyard confirms exist (stops strangers from making Caddy request certs).
+	on_demand_tls {
+		ask http://127.0.0.1:8080/api/caddy/ask
+	}
+}
+
+# The dashboard
+{{DASHBOARD_HOST}} {
+	reverse_proxy 127.0.0.1:8080
+}
+
+# Every app: https://<app>.<SHIPYARD_DOMAIN>
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:8080
+}
