@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/fcc76ae2-a151-46a8-b90c-fb80348cb653
+
 # ⛵ Shipyard
 
 **The self-hosted PaaS that fixes itself and sleeps when idle.**
