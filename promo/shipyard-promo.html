@@ -1,0 +1,2169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shipyard: Blueprint Build</title>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js" } }</script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #05070c; color: #e8eefc; font: 14px system-ui, -apple-system, 'Segoe UI', sans-serif; overflow: hidden; }
+  #stage { position: absolute; inset: 0 0 56px 0; display: grid; place-items: center; }
+  canvas { display: block; background: #000; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 56px; display: flex; align-items: center; gap: 12px; padding: 0 16px; background: #0c1120; border-top: 1px solid #1c2540; }
+  button, label.btn { background: #18213a; color: #e8eefc; border: 1px solid #2a3760; border-radius: 7px; padding: 6px 12px; font: inherit; cursor: pointer; white-space: nowrap; }
+  button:hover, label.btn:hover { background: #223056; }
+  #play { width: 44px; font-size: 16px; padding: 4px 0; }
+  #scrub { flex: 1; accent-color: #4d86ff; }
+  #time { font-family: ui-monospace, Consolas, monospace; min-width: 116px; text-align: right; color: #a9b6d8; }
+  .tog { display: flex; align-items: center; gap: 6px; color: #a9b6d8; white-space: nowrap; }
+  #vo { color: #7f8db3; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #drop { position: absolute; inset: 0; display: none; place-items: center; background: rgba(30,60,140,.55); font-size: 22px; border: 3px dashed #9cb8ff; z-index: 9; }
+  #loading { position: absolute; inset: 0; display: grid; place-items: center; color: #7f8db3; }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" width="1920" height="1080"></canvas><div id="loading">Loading…</div></div>
+<div id="bar">
+  <button id="play" title="Play / pause (space)">▶</button>
+  <input id="scrub" type="range" min="0" max="1" step="0.001" value="0">
+  <span id="time">0.00 / 0.00</span>
+  <label class="tog"><input id="snd" type="checkbox" checked> Sound</label>
+  <label class="tog"><input id="loop" type="checkbox" checked> Loop</label>
+  <label class="btn">Load voiceover<input id="file" type="file" accept="audio/*"></label>
+  <span id="vo">no voiceover</span>
+</div>
+<div id="drop">Drop the voiceover audio file</div>
+<script type="text/plain" id="lib-stage">
+// STAGE: a small film-style rendering kit for three.js motion graphics. Classic script; needs a global THREE (core only,
+// no addons). It gives every style the same pipeline:
+//   - one clock: stage.seek(t) builds the whole frame for time t, so frames can be rendered alone and in any order
+//   - accumulation rendering: each frame is the average of N sub-renders, which gives real motion blur, anti-aliasing,
+//     true depth of field (the camera moves across a lens aperture) and soft area-light shadows (lights move across
+//     their own surface), all without post-process tricks
+//   - HDR bloom, tone mapping, vignette, grain, chromatic aberration and a crisp 2D overlay for captions
+//   - code-built lighting environments (no HDRI files), a real mirror floor, canvas textures, text planes, easing,
+//     seeded random and noise
+// Globals: K (helpers) and registerStyle(). A style is { id, name, ..., render: {...}, build(S) -> { update(t), overlay? } }.
+(function (root) {
+  const THREE = root.THREE;
+  const K = {};
+  const STYLES = [];
+  root.STYLES = STYLES;
+  root.registerStyle = (s) => { STYLES.push(s); return s; };
+
+  // ---------------------------------------------------------------- maths
+  K.clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+  K.lerp = (a, b, t) => a + (b - a) * t;
+  K.map = (x, a, b, c, d) => c + (d - c) * K.clamp((x - a) / (b - a));
+  K.smooth = (a, b, x) => { const t = K.clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+  // progress of time t through the window [a, b], 0..1, optionally eased: K.seg(t, 1, 2.5, K.ease.out)
+  K.seg = (t, a, b, ease) => { const u = K.clamp((t - a) / (b - a)); return ease ? ease(u) : u; };
+  K.ease = {
+    linear: (t) => t,
+    in: (t) => t * t * t,
+    out: (t) => 1 - Math.pow(1 - t, 3),
+    inOut: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+    outQuint: (t) => 1 - Math.pow(1 - t, 5),
+    inOutQuint: (t) => (t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2),
+    outExpo: (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * t)),
+    inExpo: (t) => (t <= 0 ? 0 : Math.pow(2, 10 * t - 10)),
+    outBack: (t, s = 1.70158) => 1 + (s + 1) * Math.pow(t - 1, 3) + s * Math.pow(t - 1, 2),
+    inBack: (t, s = 1.70158) => (s + 1) * t * t * t - s * t * t,
+    outElastic: (t) => (t <= 0 ? 0 : t >= 1 ? 1 : Math.pow(2, -10 * t) * Math.sin((t * 10 - 0.75) * (2 * Math.PI) / 3) + 1),
+    outBounce: (t) => { const n = 7.5625, d = 2.75; if (t < 1 / d) return n * t * t; if (t < 2 / d) return n * (t -= 1.5 / d) * t + 0.75; if (t < 2.5 / d) return n * (t -= 2.25 / d) * t + 0.9375; return n * (t -= 2.625 / d) * t + 0.984375; },
+  };
+  // damped spring from 0 to 1 starting at time 0 (t in seconds). freq in Hz, damp 0..1 (1 = no overshoot)
+  K.spring = (t, freq = 2.2, damp = 0.45) => {
+    if (t <= 0) return 0;
+    const w = 2 * Math.PI * freq;
+    if (damp >= 1) return 1 - Math.exp(-w * t) * (1 + w * t);
+    const wd = w * Math.sqrt(1 - damp * damp);
+    return 1 - Math.exp(-damp * w * t) * (Math.cos(wd * t) + (damp * w / wd) * Math.sin(wd * t));
+  };
+  // keyframe track: K.track([[0, [0,2,8]], [3, [2,2,6], 'inOut'], [6, 5, K.ease.out]]) -> f(t). Values are numbers or
+  // arrays; the ease on a key shapes the move INTO that key.
+  K.track = (keys) => (t) => {
+    if (t <= keys[0][0]) return keys[0][1];
+    for (let i = 1; i < keys.length; i++) {
+      if (t <= keys[i][0]) {
+        const [t0, v0] = keys[i - 1], [t1, v1, e] = keys[i];
+        const fn = typeof e === 'function' ? e : K.ease[e || 'inOut'];
+        const u = fn((t - t0) / (t1 - t0));
+        return Array.isArray(v0) ? v0.map((a, k) => a + (v1[k] - a) * u) : v0 + (v1 - v0) * u;
+      }
+    }
+    return keys[keys.length - 1][1];
+  };
+
+  // like K.track, but the value flows smoothly THROUGH the middle keys without stopping at them (it only eases in at
+  // the first key and out at the last). Use it for camera moves that should feel like one continuous shot.
+  K.path = (keys) => {
+    const n = keys.length, arr = Array.isArray(keys[0][1]), val = (i) => (arr ? keys[i][1] : [keys[i][1]]), dim = val(0).length;
+    const m = keys.map((_, i) => (i === 0 || i === n - 1 ? new Array(dim).fill(0) : val(i).map((_, k) => (val(i + 1)[k] - val(i - 1)[k]) / (keys[i + 1][0] - keys[i - 1][0]))));
+    return (t) => {
+      if (t <= keys[0][0]) return keys[0][1];
+      if (t >= keys[n - 1][0]) return keys[n - 1][1];
+      let i = 1; while (keys[i][0] < t) i++;
+      const t0 = keys[i - 1][0], h = keys[i][0] - t0, u = (t - t0) / h, u2 = u * u, u3 = u2 * u;
+      const a = val(i - 1), b = val(i), out = a.map((_, k) => (2 * u3 - 3 * u2 + 1) * a[k] + (u3 - 2 * u2 + u) * h * m[i - 1][k] + (-2 * u3 + 3 * u2) * b[k] + (u3 - u2) * h * m[i][k]);
+      return arr ? out : out[0];
+    };
+  };
+
+  // ---------------------------------------------------------------- seeded random and noise
+  K.rng = (seed) => {
+    let a = (typeof seed === 'string' ? [...seed].reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261) : seed * 2654435761) >>> 0;
+    const r = () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    r.range = (lo, hi) => lo + (hi - lo) * r();
+    r.int = (lo, hi) => Math.floor(lo + (hi - lo + 1) * r());
+    r.pick = (arr) => arr[Math.floor(r() * arr.length)];
+    r.chance = (p) => r() < p;
+    r.gauss = () => { let u = 0, v = 0; while (u === 0) u = r(); v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+    r.sign = () => (r() < 0.5 ? -1 : 1);
+    return r;
+  };
+  // a stable 0..1 hash of up to three numbers (handy for per-instance variation without storing arrays)
+  K.hash = (x, y = 0, z = 0) => { let h = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453123; return h - Math.floor(h); };
+  K.noise = (seed = 1) => {
+    const r = K.rng(seed), p = new Uint8Array(512), perm = Array.from({ length: 256 }, (_, i) => i);
+    for (let i = 255; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [perm[i], perm[j]] = [perm[j], perm[i]]; }
+    for (let i = 0; i < 512; i++) p[i] = perm[i & 255];
+    const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+    const grad = (h, x, y, z) => { const u = (h & 15) < 8 ? x : y, v = (h & 15) < 4 ? y : (h & 15) === 12 || (h & 15) === 14 ? x : z; return ((h & 1) ? -u : u) + ((h & 2) ? -v : v); };
+    const n3 = (x, y, z) => {
+      const X = Math.floor(x) & 255, Y = Math.floor(y) & 255, Z = Math.floor(z) & 255;
+      x -= Math.floor(x); y -= Math.floor(y); z -= Math.floor(z);
+      const u = fade(x), v = fade(y), w = fade(z), A = p[X] + Y, AA = p[A] + Z, AB = p[A + 1] + Z, B = p[X + 1] + Y, BA = p[B] + Z, BB = p[B + 1] + Z;
+      const L = K.lerp;
+      return L(L(L(grad(p[AA], x, y, z), grad(p[BA], x - 1, y, z), u), L(grad(p[AB], x, y - 1, z), grad(p[BB], x - 1, y - 1, z), u), v),
+        L(L(grad(p[AA + 1], x, y, z - 1), grad(p[BA + 1], x - 1, y, z - 1), u), L(grad(p[AB + 1], x, y - 1, z - 1), grad(p[BB + 1], x - 1, y - 1, z - 1), u), v), w);
+    };
+    const fbm = (x, y, z = 0, oct = 4) => { let s = 0, a = 0.5, f = 1; for (let i = 0; i < oct; i++) { s += a * n3(x * f, y * f, z * f); a *= 0.5; f *= 2; } return s; };
+    return { n3, n2: (x, y) => n3(x, y, 0), fbm };
+  };
+  const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+  K.halton = halton;
+
+  // ---------------------------------------------------------------- textures, text, geometry
+  // K.canvasTex(1024, 512, (ctx, w, h) => {...}) -> THREE.CanvasTexture (sRGB, mipmapped). Redraw with tex.redraw(fn).
+  K.canvasTex = (w, h, draw, opts = {}) => {
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d');
+    if (draw) draw(ctx, w, h);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = opts.data ? THREE.NoColorSpace : THREE.SRGBColorSpace;
+    tex.anisotropy = 8; tex.generateMipmaps = true; tex.minFilter = THREE.LinearMipmapLinearFilter;
+    if (opts.repeat) { tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(opts.repeat[0], opts.repeat[1]); }
+    tex.redraw = (fn) => { ctx.clearRect(0, 0, w, h); fn(ctx, w, h); tex.needsUpdate = true; };
+    tex.canvas2d = cv; tex.ctx = ctx;
+    return tex;
+  };
+  // A flat piece of text living in the 3D world. K.textPlane('Hello', { font: '800 160px "Inter"', color: '#fff',
+  // height: 0.5 }) -> Mesh whose world height is `height` units per line. opts: align, lineHeight, glow (emissive
+  // multiplier for bloom), lit (use a lit material so it takes shadows), maxWidthPx, letterSpacing (px), pad (px).
+  K.textPlane = (text, o = {}) => {
+    const font = o.font || '700 160px "Inter"', px = +(/(\d+(?:\.\d+)?)px/.exec(font) || [0, 160])[1];
+    const lines = String(text).split('\n'), lh = (o.lineHeight || 1.12) * px, pad = o.pad == null ? Math.ceil(px * 0.25) : o.pad;
+    const m = document.createElement('canvas').getContext('2d'); m.font = font;
+    if (o.letterSpacing) m.letterSpacing = o.letterSpacing + 'px';
+    const wpx = Math.ceil(Math.max(...lines.map((l) => m.measureText(l).width))) + pad * 2, hpx = Math.ceil(lh * lines.length) + pad * 2;
+    const tex = K.canvasTex(wpx, hpx, (ctx) => {
+      ctx.font = font; if (o.letterSpacing) ctx.letterSpacing = o.letterSpacing + 'px';
+      ctx.textBaseline = 'middle'; ctx.textAlign = o.align || 'center'; ctx.fillStyle = o.color || '#ffffff';
+      const x = o.align === 'left' ? pad : o.align === 'right' ? wpx - pad : wpx / 2;
+      lines.forEach((l, i) => ctx.fillText(l, x, pad + lh * (i + 0.5)));
+    });
+    const unit = (o.height || 1) / px, hWorld = hpx * unit, wWorld = wpx * unit; // `height` = world size of the font's px size
+    const mat = o.lit
+      ? new THREE.MeshStandardMaterial({ map: tex, transparent: true, alphaTest: 0.02, roughness: o.roughness == null ? 0.8 : o.roughness, metalness: 0 })
+      : new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false });
+    if (o.glow && !o.lit) mat.color.setScalar(o.glow);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(wWorld, hWorld), mat);
+    mesh.userData.size = [wWorld, hWorld]; mesh.userData.tex = tex;
+    return mesh;
+  };
+  // Box with rounded edges, centred on the origin. r = edge radius, seg = roundness.
+  K.roundedBox = (w, h, d, r = 0.05, seg = 6) => {
+    r = Math.max(1e-4, Math.min(r, w / 2, h / 2, d / 2));
+    const N = 2 * seg + 1, g = new THREE.BoxGeometry(2, 2, 2, N, N, N), p = g.attributes.position, nrm = g.attributes.normal;
+    const half = [w / 2 - r, h / 2 - r, d / 2 - r], v = new THREE.Vector3();
+    for (let i = 0; i < p.count; i++) {
+      const c = [p.getX(i), p.getY(i), p.getZ(i)], inner = [0, 0, 0], a = [0, 0, 0];
+      for (let k = 0; k < 3; k++) {
+        const idx = Math.round((c[k] + 1) * N / 2), side = idx <= seg ? -1 : 1;
+        a[k] = idx <= seg ? -(1 - idx / seg) : (idx - seg - 1) / seg; inner[k] = side * half[k];
+      }
+      v.set(Math.tan(a[0] * Math.PI / 4), Math.tan(a[1] * Math.PI / 4), Math.tan(a[2] * Math.PI / 4)).normalize();
+      p.setXYZ(i, inner[0] + v.x * r, inner[1] + v.y * r, inner[2] + v.z * r); nrm.setXYZ(i, v.x, v.y, v.z);
+    }
+    // UVs: each of the six sides is mapped flat, 0..1 across the whole side, so textures are not stretched at the corners
+    const uv = g.attributes.uv, per = (N + 1) * (N + 1), sz = [w, h, d];
+    const ax = [[2, 1, -1], [2, 1, 1], [0, 2, 1, -1], [0, 2, 1, 1], [0, 1, 1], [0, 1, -1]];   // [u axis, v axis, u sign, v sign] for +x -x +y -y +z -z
+    for (let i = 0; i < p.count; i++) {
+      const f = ax[Math.min(5, Math.floor(i / per))], c = [p.getX(i), p.getY(i), p.getZ(i)];
+      uv.setXY(i, f[2] * c[f[0]] / sz[f[0]] + 0.5, (f[3] || 1) * c[f[1]] / sz[f[1]] + 0.5);
+    }
+    g.computeBoundingBox(); g.computeBoundingSphere();
+    return g;
+  };
+  // Flat rounded rectangle (a card, a screen, a tile), in the XY plane facing +Z, with UVs 0..1 across it.
+  K.roundedRect = (w, h, r = 0.05, seg = 8) => {
+    const s = new THREE.Shape(), x = w / 2, y = h / 2; r = Math.min(r, x, y);
+    s.moveTo(-x + r, -y); s.lineTo(x - r, -y); s.absarc(x - r, -y + r, r, -Math.PI / 2, 0); s.lineTo(x, y - r); s.absarc(x - r, y - r, r, 0, Math.PI / 2);
+    s.lineTo(-x + r, y); s.absarc(-x + r, y - r, r, Math.PI / 2, Math.PI); s.lineTo(-x, -y + r); s.absarc(-x + r, -y + r, r, Math.PI, Math.PI * 1.5);
+    const g = new THREE.ShapeGeometry(s, seg), p = g.attributes.position, uv = g.attributes.uv;
+    for (let i = 0; i < p.count; i++) uv.setXY(i, p.getX(i) / w + 0.5, p.getY(i) / h + 0.5);
+    return g;
+  };
+  // Tube along a list of [x,y,z] points (smooth Catmull-Rom). closed loops allowed.
+  K.tube = (pts, radius = 0.05, o = {}) => {
+    const curve = new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(p[0], p[1], p[2] || 0)), !!o.closed, 'centripetal');
+    const g = new THREE.TubeGeometry(curve, o.segments || Math.max(8, pts.length * 3), radius, o.radial || 12, !!o.closed);
+    g.userData.curve = curve;
+    return g;
+  };
+  // Set instance i of an InstancedMesh: K.place(mesh, i, [x,y,z], [rx,ry,rz], scale | [sx,sy,sz]). Call
+  // mesh.instanceMatrix.needsUpdate = true once after a batch.
+  const _o = new THREE.Object3D();
+  K.place = (mesh, i, p, r, s) => {
+    _o.position.set(p[0], p[1], p[2]); if (r) _o.rotation.set(r[0], r[1], r[2]); else _o.rotation.set(0, 0, 0);
+    if (s == null) _o.scale.set(1, 1, 1); else if (typeof s === 'number') _o.scale.set(s, s, s); else _o.scale.set(s[0], s[1], s[2]);
+    _o.updateMatrix(); mesh.setMatrixAt(i, _o.matrix);
+  };
+  // Camera: position, look-at target, optional fov and roll. K.focus sets the lens: focus distance (or a point to
+  // focus on) and aperture radius in world units (0 = everything sharp).
+  const _v = new THREE.Vector3();
+  K.look = (cam, pos, target, fov, roll) => {
+    cam.position.set(pos[0], pos[1], pos[2]); cam.up.set(0, 1, 0); cam.lookAt(target[0], target[1], target[2]);
+    if (roll) cam.rotateZ(roll);
+    if (fov && fov !== cam.fov) { cam.fov = fov; cam.updateProjectionMatrix(); }
+  };
+  K.focus = (cam, at, aperture) => {
+    cam.userData.focus = typeof at === 'number' ? at : _v.set(at[0], at[1], at[2]).distanceTo(cam.position);
+    if (aperture != null) cam.userData.aperture = aperture;
+  };
+
+  // ---------------------------------------------------------------- lighting
+  // Code-built lighting environment for reflections and soft fill (replaces an HDRI). K.env(S, { top, horizon,
+  // bottom: sky gradient colours; panels: [{ pos:[x,y,z], size:[w,h], color, power }] bright rectangles that face the
+  // origin (softboxes, windows, a sun); intensity; background: true to also show it behind the scene; blur }).
+  // Metal and glass can only shine if the environment has something bright in it.
+  K.env = (S, o = {}) => {
+    const es = new THREE.Scene();
+    const sky = new THREE.Mesh(new THREE.SphereGeometry(60, 48, 24), new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite: false,
+      uniforms: { top: { value: new THREE.Color(o.top || '#0b0d12') }, hor: { value: new THREE.Color(o.horizon || o.top || '#14171f') }, bot: { value: new THREE.Color(o.bottom || o.horizon || '#050506') }, gain: { value: o.skyPower == null ? 1 : o.skyPower } },
+      vertexShader: 'varying vec3 vD; void main(){ vD = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+      fragmentShader: 'varying vec3 vD; uniform vec3 top, hor, bot; uniform float gain; void main(){ float y = normalize(vD).y; vec3 c = y > 0.0 ? mix(hor, top, pow(y, 0.6)) : mix(hor, bot, pow(-y, 0.5)); gl_FragColor = vec4(c * gain, 1.0); }',
+    }));
+    es.add(sky);
+    for (const p of o.panels || []) {
+      const c = new THREE.Color(p.color || '#ffffff').multiplyScalar(p.power == null ? 5 : p.power);
+      const m = new THREE.Mesh(p.round ? new THREE.CircleGeometry((p.size ? p.size[0] : 4) / 2, 40) : new THREE.PlaneGeometry(p.size ? p.size[0] : 4, p.size ? p.size[1] : 4), new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide }));
+      m.position.set(p.pos[0], p.pos[1], p.pos[2]); m.lookAt(0, p.aimY || 0, 0); es.add(m);
+    }
+    const pm = new THREE.PMREMGenerator(S.renderer);
+    const rt = pm.fromScene(es, o.blur == null ? 0.02 : o.blur, 0.1, 200);
+    pm.dispose();
+    S.scene.environment = rt.texture;
+    S.scene.environmentIntensity = o.intensity == null ? 1 : o.intensity;
+    if (o.background) { S.scene.background = rt.texture; S.scene.backgroundBlurriness = o.backgroundBlur == null ? 0.5 : o.backgroundBlur; S.scene.backgroundIntensity = o.backgroundIntensity == null ? 1 : o.backgroundIntensity; }
+    return rt.texture;
+  };
+  // A shadow-casting spot light with a real size: `soft` is the radius of the light's surface in world units, which
+  // gives true soft-edged shadows (bigger = softer). o: pos, target, color, power, angle, penumbra, soft, mapSize, near, far.
+  K.spot = (S, o = {}) => {
+    const l = new THREE.SpotLight(o.color || '#ffffff', o.power == null ? 80 : o.power, o.distance || 0, o.angle == null ? 0.5 : o.angle, o.penumbra == null ? 0.6 : o.penumbra, o.decay == null ? 2 : o.decay);
+    l.position.set(...(o.pos || [3, 6, 4])); l.target.position.set(...(o.target || [0, 0, 0]));
+    l.castShadow = o.shadow !== false; l.shadow.mapSize.setScalar(o.mapSize || 2048); l.shadow.bias = o.bias == null ? -0.0004 : o.bias; l.shadow.normalBias = o.normalBias == null ? 0.02 : o.normalBias;
+    l.shadow.camera.near = o.near || 0.5; l.shadow.camera.far = o.far || 60;
+    S.scene.add(l, l.target);
+    if (o.soft) S.softLights.push({ light: l, radius: o.soft });
+    return l;
+  };
+  // A sun: parallel light with shadows. `size` is the half-width of the area that gets shadows, `soft` the blur of
+  // shadow edges in world units at the light (0.3-1.5 looks natural). o: pos, target, color, power, size, soft, mapSize.
+  K.sun = (S, o = {}) => {
+    const l = new THREE.DirectionalLight(o.color || '#ffffff', o.power == null ? 3 : o.power);
+    l.position.set(...(o.pos || [6, 10, 5])); l.target.position.set(...(o.target || [0, 0, 0]));
+    const s = o.size || 8, c = l.shadow.camera;
+    l.castShadow = o.shadow !== false; c.left = -s; c.right = s; c.top = s; c.bottom = -s; c.near = 0.5; c.far = o.far || 80;
+    l.shadow.mapSize.setScalar(o.mapSize || 2048); l.shadow.bias = o.bias == null ? -0.0004 : o.bias; l.shadow.normalBias = o.normalBias == null ? 0.02 : o.normalBias;
+    S.scene.add(l, l.target);
+    if (o.soft) S.softLights.push({ light: l, radius: o.soft });
+    return l;
+  };
+  // Sky light with real occlusion: light arrives from the whole dome and is blocked by objects, so creases, contact
+  // points and the ground under things darken softly (ambient occlusion, but physically made). o: color, power,
+  // size (half-width covered), center, mapSize, spread (1 = full dome, lower = more from above).
+  K.skyLight = (S, o = {}) => {
+    const l = new THREE.DirectionalLight(o.color || '#ffffff', o.power == null ? 1.5 : o.power);
+    const s = o.size || 8, c = l.shadow.camera;
+    l.castShadow = true; c.left = -s; c.right = s; c.top = s; c.bottom = -s; c.near = 0.5; c.far = (o.dist || 30) * 2;
+    l.shadow.mapSize.setScalar(o.mapSize || 1024); l.shadow.bias = o.bias == null ? -0.0006 : o.bias; l.shadow.normalBias = o.normalBias == null ? 0.03 : o.normalBias;
+    l.target.position.set(...(o.center || [0, 0, 0]));
+    S.scene.add(l, l.target);
+    S.skyLights.push({ light: l, dist: o.dist || 30, spread: o.spread == null ? 1 : o.spread });
+    return l;
+  };
+  // A real mirror floor at height y: reflects the scene, and still takes light and shadows like a normal material.
+  // o: y, size, color, roughness (0 = perfect mirror, 0.3 = soft blurred reflection), strength (0..1), metalness,
+  // fresnel (true = reflects more at grazing angles, like polished stone or wet ground), map/normalMap etc via `material`.
+  K.mirrorFloor = (S, o = {}) => {
+    const y = o.y || 0, W = S.W, H = S.H, scale = o.resolution || 1;
+    const rt = new THREE.WebGLRenderTarget(Math.round(W * scale), Math.round(H * scale), { type: THREE.HalfFloatType, samples: S.msaa, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+    const mat = new THREE.MeshStandardMaterial(Object.assign({ color: o.color || '#111114', roughness: o.surfaceRoughness == null ? 0.35 : o.surfaceRoughness, metalness: o.metalness || 0 }, o.material || {}));
+    const u = { tMirror: { value: rt.texture }, uMirrorMatrix: { value: new THREE.Matrix4() }, uMirrorStrength: { value: o.strength == null ? 0.6 : o.strength }, uMirrorFresnel: { value: o.fresnel === false ? 0 : 1 }, uMirrorFade: { value: o.fade || 0 }, uMirrorBlur: { value: (o.roughness || 0) * 7 } };
+    mat.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, u);
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nuniform mat4 uMirrorMatrix; varying vec4 vMirrorCoord; varying vec3 vMirrorWorld;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvec4 mw = modelMatrix * vec4(transformed, 1.0); vMirrorWorld = mw.xyz; vMirrorCoord = uMirrorMatrix * mw;');
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform sampler2D tMirror; uniform float uMirrorStrength, uMirrorFresnel, uMirrorFade, uMirrorBlur; varying vec4 vMirrorCoord; varying vec3 vMirrorWorld;')
+        .replace('#include <opaque_fragment>', `vec3 mRefl = min(texture2DProj(tMirror, vMirrorCoord, uMirrorBlur).rgb, vec3(12.0));
+          float mF = pow(1.0 - saturate(dot(normalize(vViewPosition), normal)), 5.0);
+          float mK = uMirrorStrength * mix(1.0, 0.06 + 0.94 * mF, uMirrorFresnel);
+          if (uMirrorFade > 0.0) mK *= exp(-length(vMirrorWorld.xz) / uMirrorFade);
+          outgoingLight += mRefl * mK;
+          #include <opaque_fragment>`);
+    };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(o.size || 80, o.size || 80), mat);
+    mesh.rotation.x = -Math.PI / 2; mesh.position.y = y; mesh.receiveShadow = true;
+    S.scene.add(mesh);
+    S.mirrors.push({ mesh, rt, u, y, rough: o.roughness || 0, cam: new THREE.PerspectiveCamera() });
+    return mesh;
+  };
+
+  // ---------------------------------------------------------------- the stage
+  const QUAD_VS = 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  const TONE = `
+    vec3 tmFilmic(vec3 c){ // ACES fitted (Stephen Hill)
+      mat3 a = mat3(0.59719,0.07600,0.02840, 0.35458,0.90834,0.13383, 0.04823,0.01566,0.83777);
+      mat3 b = mat3(1.60475,-0.10208,-0.00327, -0.53108,1.10813,-0.07276, -0.07367,-0.00605,1.07602);
+      c = a * (c / 0.6); vec3 x = c * (c + 0.0245786) - 0.000090537; vec3 y = c * (0.983729 * c + 0.4329510) + 0.238081;
+      return clamp(b * (x / y), 0.0, 1.0);
+    }
+    vec3 tmNeutral(vec3 c){ // Khronos PBR neutral: keeps colours true, only compresses highlights
+      float x = min(c.r, min(c.g, c.b)); float off = x < 0.08 ? x - 6.25 * x * x : 0.04; c -= off;
+      float peak = max(c.r, max(c.g, c.b)); if (peak < 0.76) return c;
+      float d = 1.0 - 0.76; float np = 1.0 - d * d / (peak + d - 0.76); c *= np / peak;
+      float g = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0); return mix(c, vec3(np), g);
+    }
+    vec3 tmAgx(vec3 c){ // AgX (minimal, Benjamin Wrensch): soft, filmic, desaturates bright colours gracefully
+      mat3 m = mat3(0.842479062253094,0.0423282422610123,0.0423756549057051, 0.0784335999999992,0.878468636469772,0.0784336, 0.0792237451477643,0.0791661274605434,0.879142973793104);
+      mat3 mi = mat3(1.19687900512017,-0.0528968517574562,-0.0529716355144438, -0.0980208811401368,1.15190312990417,-0.0980434501171241, -0.0990297440797205,-0.0989611768448433,1.15107367264116);
+      c = m * c; c = clamp((log2(max(c, 1e-10)) + 12.47393) / 16.5, 0.0, 1.0);
+      vec3 x2 = c * c, x4 = x2 * x2;
+      c = 15.5 * x4 * x2 - 40.14 * x4 * c + 31.96 * x4 - 6.868 * x2 * c + 0.4298 * x2 + 0.1191 * c - 0.00232;
+      c = mi * c; return pow(max(c, 0.0), vec3(2.2));
+    }`;
+
+  function pass(frag, uniforms) {
+    return new THREE.ShaderMaterial({ vertexShader: QUAD_VS, fragmentShader: 'precision highp float; varying vec2 vUv;\n' + frag, uniforms, depthTest: false, depthWrite: false });
+  }
+
+  // createStage(canvas, style, { samples }) -> S. S.seek(t) renders one finished frame.
+  K.createStage = (canvas, style, opts = {}) => {
+    const R = Object.assign({ samples: 32, preview: 3, shutter: 0.5, fps: 30, exposure: 1, tone: 'filmic', bloom: 0.25, bloomThreshold: 1.0, bloomRadius: 1, vignette: 0.25, grain: 0.03, ca: 0, saturation: 1, contrast: 1, lift: 0, fov: 35, near: 0.1, far: 200, background: '#000000', shadows: true }, style.render || {});
+    const W = opts.width || 1920, H = opts.height || 1080;
+    const N = Math.max(1, opts.samples || R.samples);
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.shadowMap.enabled = !!R.shadows; renderer.shadowMap.type = R.shadowType === 'vsm' ? THREE.VSMShadowMap : THREE.PCFShadowMap;
+    const scene = new THREE.Scene(); scene.background = new THREE.Color(R.background);
+    const camera = new THREE.PerspectiveCamera(R.fov, W / H, R.near, R.far);
+    camera.position.set(0, 1.5, 8); camera.userData.aperture = 0; camera.userData.focus = 8;
+    const msaa = N >= 8 ? 0 : 4;
+    const S = { THREE, K, renderer, scene, camera, W, H, style, R, samples: N, msaa, softLights: [], skyLights: [], mirrors: [], duration: style.duration || 6 };
+
+    const HF = { type: THREE.HalfFloatType, depthBuffer: false };
+    const sceneRT = new THREE.WebGLRenderTarget(W, H, { type: THREE.HalfFloatType, samples: msaa });
+    const accRT = new THREE.WebGLRenderTarget(W, H, HF);
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+    const qScene = new THREE.Scene(); qScene.add(quad);
+    const qCam = new THREE.Camera();
+    const draw = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); renderer.render(qScene, qCam); };
+
+    const mAcc = pass('uniform sampler2D tex; uniform float w; void main(){ gl_FragColor = vec4(min(texture2D(tex, vUv).rgb, vec3(64.0)) * w, w); }', { tex: { value: sceneRT.texture }, w: { value: 1 } });
+    mAcc.blending = THREE.CustomBlending; mAcc.blendEquation = THREE.AddEquation; mAcc.blendSrc = THREE.OneFactor; mAcc.blendDst = THREE.OneFactor; mAcc.transparent = true;
+
+    // bloom: threshold, then a chain of down-samples and smooth up-samples (wide, soft, no blockiness)
+    const LV = 7, bl = [];
+    for (let i = 0, w = W >> 1, h = H >> 1; i < LV && w > 4 && h > 4; i++, w >>= 1, h >>= 1) bl.push({ d: new THREE.WebGLRenderTarget(w, h, HF), u: new THREE.WebGLRenderTarget(w, h, HF), w, h });
+    const mPre = pass('uniform sampler2D tex; uniform float thr; void main(){ vec3 c = min(texture2D(tex, vUv).rgb, vec3(60.0)); float l = max(c.r, max(c.g, c.b)); float k = clamp((l - thr) / max(thr * 0.5, 1e-3), 0.0, 1.0); gl_FragColor = vec4(c * k * k * (3.0 - 2.0 * k), 1.0); }', { tex: { value: accRT.texture }, thr: { value: R.bloomThreshold } });
+    const mDown = pass(`uniform sampler2D tex; uniform vec2 px;
+      void main(){ vec3 a = texture2D(tex, vUv + px * vec2(-2, 2)).rgb, b = texture2D(tex, vUv + px * vec2(0, 2)).rgb, c = texture2D(tex, vUv + px * vec2(2, 2)).rgb,
+        d = texture2D(tex, vUv + px * vec2(-2, 0)).rgb, e = texture2D(tex, vUv).rgb, f = texture2D(tex, vUv + px * vec2(2, 0)).rgb,
+        g = texture2D(tex, vUv + px * vec2(-2, -2)).rgb, h = texture2D(tex, vUv + px * vec2(0, -2)).rgb, i = texture2D(tex, vUv + px * vec2(2, -2)).rgb,
+        j = texture2D(tex, vUv + px * vec2(-1, 1)).rgb, k = texture2D(tex, vUv + px * vec2(1, 1)).rgb, l = texture2D(tex, vUv + px * vec2(-1, -1)).rgb, m = texture2D(tex, vUv + px * vec2(1, -1)).rgb;
+        gl_FragColor = vec4(e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125, 1.0); }`, { tex: { value: null }, px: { value: new THREE.Vector2() } });
+    const mUp = pass(`uniform sampler2D tex, add; uniform vec2 px; uniform float r;
+      void main(){ vec2 o = px * r; vec3 s = texture2D(tex, vUv).rgb * 4.0 + (texture2D(tex, vUv + vec2(o.x, 0)).rgb + texture2D(tex, vUv - vec2(o.x, 0)).rgb + texture2D(tex, vUv + vec2(0, o.y)).rgb + texture2D(tex, vUv - vec2(0, o.y)).rgb) * 2.0
+        + texture2D(tex, vUv + o).rgb + texture2D(tex, vUv - o).rgb + texture2D(tex, vUv + vec2(o.x, -o.y)).rgb + texture2D(tex, vUv + vec2(-o.x, o.y)).rgb;
+        gl_FragColor = vec4(s / 16.0 + texture2D(add, vUv).rgb, 1.0); }`, { tex: { value: null }, add: { value: null }, px: { value: new THREE.Vector2() }, r: { value: R.bloomRadius } });
+
+    const ovCanvas = document.createElement('canvas'); ovCanvas.width = W; ovCanvas.height = H;
+    const ovCtx = ovCanvas.getContext('2d');
+    const ovTex = new THREE.CanvasTexture(ovCanvas); ovTex.colorSpace = THREE.NoColorSpace; ovTex.premultiplyAlpha = true; ovTex.generateMipmaps = false; ovTex.minFilter = THREE.LinearFilter;
+    const mOut = pass(TONE + `
+      uniform sampler2D tex, bloom; uniform float exposure, bloomK, vig, ca, sat, con, lift, levels; uniform int tone; uniform vec2 res;
+      void main(){
+        vec2 d = vUv - 0.5; float r2 = dot(d, d);
+        vec3 c;
+        if (ca > 0.0) { c.r = texture2D(tex, 0.5 + d * (1.0 + ca * r2)).r; c.g = texture2D(tex, vUv).g; c.b = texture2D(tex, 0.5 + d * (1.0 - ca * r2)).b; }
+        else c = texture2D(tex, vUv).rgb;
+        c += texture2D(bloom, vUv).rgb * bloomK / levels;
+        c = max(c * exposure, 0.0);
+        c = tone == 0 ? tmFilmic(c) : tone == 1 ? tmNeutral(c) : tone == 2 ? tmAgx(c) : clamp(c, 0.0, 1.0);
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = mix(vec3(l), c, sat); c = (c - 0.5) * con + 0.5; c = c + lift * (1.0 - c);
+        c *= 1.0 - vig * smoothstep(0.22, 0.8, length(d * vec2(1.0, 0.82)));
+        c = clamp(c, 0.0, 1.0);
+        c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+        gl_FragColor = vec4(c, 1.0);
+      }`, { tex: { value: accRT.texture }, bloom: { value: null }, exposure: { value: R.exposure }, bloomK: { value: R.bloom }, vig: { value: R.vignette }, ca: { value: R.ca }, sat: { value: R.saturation }, con: { value: R.contrast }, lift: { value: R.lift }, levels: { value: 1 }, tone: { value: { filmic: 0, neutral: 1, agx: 2, linear: 3 }[R.tone] ?? 0 }, res: { value: new THREE.Vector2(W, H) } });
+
+    // after grading the picture is 8-bit display colour: optional style filters run here (painterly, dither, halftone...),
+    // then grain and the 2D overlay go on top
+    const LD = { depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
+    const ldA = new THREE.WebGLRenderTarget(W, H, LD), ldB = new THREE.WebGLRenderTarget(W, H, LD);
+    const mFin = pass(`uniform sampler2D tex, ov; uniform float grain, seed, useOv;
+      float h21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+      void main(){ vec3 c = texture2D(tex, vUv).rgb; float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float g = (h21(gl_FragCoord.xy + seed) + h21(gl_FragCoord.xy * 1.37 + seed * 1.7) - 1.0);
+        c += g * grain * (0.55 + 0.45 * (1.0 - l));
+        if (useOv > 0.5) { vec4 o = texture2D(ov, vUv); c = o.rgb + c * (1.0 - o.a); }
+        gl_FragColor = vec4(c, 1.0); }`, { tex: { value: ldA.texture }, ov: { value: ovTex }, grain: { value: R.grain }, seed: { value: 0 }, useOv: { value: 0 } });
+    const filters = [];
+    // S.addFilter(fragmentShaderBody, uniforms): a full-screen pass over the graded picture. The shader gets
+    // `uniform sampler2D tex; uniform vec2 res; uniform float time; varying vec2 vUv;` and must set gl_FragColor.
+    S.addFilter = (frag, uniforms = {}) => { const m = pass('uniform sampler2D tex; uniform vec2 res; uniform float time;\n' + frag, Object.assign({ tex: { value: null }, res: { value: new THREE.Vector2(W, H) }, time: { value: 0 } }, uniforms)); filters.push(m); return m; };
+
+    let api = null;
+    const cp = new THREE.Vector3(), right = new THREE.Vector3(), up = new THREE.Vector3(), tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3(), nrm = new THREE.Vector3();
+    const rot = new THREE.Matrix4(), plane = new THREE.Plane(), clip = new THREE.Vector4(), q = new THREE.Vector4(), saved = [];
+
+    function renderMirrors(i) {
+      for (const m of S.mirrors) {
+        const cam = m.cam;
+        // roughness: tilt the mirror plane a little differently on each sub-render, which blurs the reflection
+        const a = m.rough * 0.12, th = 2 * Math.PI * halton(i + 1, 7), rr = Math.sqrt(halton(i + 1, 11)) * a;
+        nrm.set(Math.cos(th) * rr, 1, Math.sin(th) * rr).normalize();
+        const origin = tmp2.set(0, m.y, 0);
+        camera.getWorldPosition(cp);
+        const view = tmp.copy(origin).sub(cp);
+        if (view.dot(nrm) > 0) continue;
+        view.reflect(nrm).negate().add(origin);
+        rot.extractRotation(camera.matrixWorld);
+        const look = new THREE.Vector3(0, 0, -1).applyMatrix4(rot).add(cp);
+        const target = origin.clone().sub(look).reflect(nrm).negate().add(origin);
+        cam.position.copy(view); cam.up.set(0, 1, 0).applyMatrix4(rot).reflect(nrm); cam.lookAt(target);
+        cam.near = camera.near; cam.far = camera.far; cam.updateMatrixWorld(); cam.projectionMatrix.copy(camera.projectionMatrix);
+        m.u.uMirrorMatrix.value.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1).multiply(cam.projectionMatrix).multiply(cam.matrixWorldInverse);
+        // clip everything below the mirror (oblique near plane)
+        plane.setFromNormalAndCoplanarPoint(nrm, origin).applyMatrix4(cam.matrixWorldInverse);
+        clip.set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
+        const pm = cam.projectionMatrix.elements;
+        q.x = (Math.sign(clip.x) + pm[8]) / pm[0]; q.y = (Math.sign(clip.y) + pm[9]) / pm[5]; q.z = -1; q.w = (1 + pm[10]) / pm[14];
+        clip.multiplyScalar(2 / clip.dot(q));
+        pm[2] = clip.x; pm[6] = clip.y; pm[10] = clip.z + 1 - 0.003; pm[14] = clip.w;
+        m.mesh.visible = false;
+        renderer.setRenderTarget(m.rt); renderer.render(scene, cam);
+        m.mesh.visible = true;
+      }
+    }
+
+    function subRender(t, i, n) {
+      api.update(t);
+      saved.length = 0;
+      // lights with a size: sample a different point on the light each sub-render
+      S.softLights.forEach((s, k) => {
+        const l = s.light; saved.push([l, l.position.clone()]);
+        if (n === 1) return;
+        const u = (halton(i + 1, 3) + k * 0.37) % 1, v = (halton(i + 1, 5) + k * 0.61) % 1, r = Math.sqrt(u) * s.radius, a = 2 * Math.PI * v;
+        tmp.copy(l.position).sub(l.target ? l.target.position : tmp2.set(0, 0, 0)).normalize();
+        right.set(0, 1, 0).cross(tmp); if (right.lengthSq() < 1e-6) right.set(1, 0, 0); right.normalize(); up.crossVectors(tmp, right);
+        l.position.addScaledVector(right, Math.cos(a) * r).addScaledVector(up, Math.sin(a) * r);
+      });
+      S.skyLights.forEach((s, k) => {
+        const u = (halton(i + 1, 2) + k * 0.31) % 1, v = (halton(i + 1, 3) + k * 0.53) % 1;
+        const sinT = Math.sqrt(u) * s.spread, cosT = Math.sqrt(Math.max(0, 1 - sinT * sinT)), a = 2 * Math.PI * v;
+        const c = s.light.target.position;
+        if (n === 1) s.light.position.set(c.x + 0.15 * s.dist, c.y + s.dist, c.z + 0.1 * s.dist);
+        else s.light.position.set(c.x + Math.cos(a) * sinT * s.dist, c.y + cosT * s.dist, c.z + Math.sin(a) * sinT * s.dist);
+      });
+      // lens: move the camera across the aperture and shear the view so the focus plane stays put (true depth of field)
+      camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+      const camPos = camera.position.clone(), e = camera.projectionMatrix.elements;
+      if (n > 1) {
+        const ap = camera.userData.aperture || 0, fd = Math.max(0.05, camera.userData.focus || 8);
+        if (ap > 0) {
+          const r = Math.sqrt(halton(i + 1, 2)) * ap, a = 2 * Math.PI * halton(i + 1, 3), dx = Math.cos(a) * r, dy = Math.sin(a) * r;
+          right.setFromMatrixColumn(camera.matrixWorld, 0); up.setFromMatrixColumn(camera.matrixWorld, 1);
+          camera.position.addScaledVector(right, dx).addScaledVector(up, dy); camera.updateMatrixWorld();
+          e[8] -= e[0] * dx / fd; e[9] -= e[5] * dy / fd;
+        }
+        e[8] += (halton(i + 1, 5) - 0.5) * 2 / W; e[9] += (halton(i + 1, 7) - 0.5) * 2 / H;
+        camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+      }
+      if (S.mirrors.length) renderMirrors(i);
+      renderer.setRenderTarget(sceneRT); renderer.render(scene, camera);
+      camera.position.copy(camPos); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+      for (const [l, p] of saved) l.position.copy(p);
+    }
+
+    S.seek = (t, sampleOverride) => {
+      const n = sampleOverride || S.samples;
+      renderer.setRenderTarget(accRT); renderer.setClearColor(0x000000, 0); renderer.clear();
+      mAcc.uniforms.w.value = 1 / n;
+      for (let i = 0; i < n; i++) {
+        const ts = n > 1 ? t + ((i + 0.5) / n - 0.5) * R.shutter / R.fps : t;
+        subRender(K.clamp(ts, 0, S.duration), i, n);
+        renderer.autoClear = false; draw(mAcc, accRT); renderer.autoClear = true;
+      }
+      api.update(t); // leave the scene at the exact frame time (for the overlay and anything that reads it)
+      let bloomTex = null;
+      if (R.bloom > 0) {
+        mPre.uniforms.thr.value = R.bloomThreshold; draw(mPre, bl[0].d);
+        for (let i = 1; i < bl.length; i++) { mDown.uniforms.tex.value = bl[i - 1].d.texture; mDown.uniforms.px.value.set(1 / bl[i - 1].w, 1 / bl[i - 1].h); draw(mDown, bl[i].d); }
+        let prev = bl[bl.length - 1].d;
+        for (let i = bl.length - 2; i >= 0; i--) { mUp.uniforms.tex.value = prev.texture; mUp.uniforms.add.value = bl[i].d.texture; mUp.uniforms.px.value.set(1 / prev.width, 1 / prev.height); draw(mUp, bl[i].u); prev = bl[i].u; }
+        bloomTex = prev.texture;
+      }
+      const o = mOut.uniforms;
+      o.bloom.value = bloomTex; o.bloomK.value = bloomTex ? R.bloom : 0; o.levels.value = bl.length; o.exposure.value = R.exposure; o.vig.value = R.vignette; o.ca.value = R.ca; o.sat.value = R.saturation; o.con.value = R.contrast; o.lift.value = R.lift;
+      draw(mOut, ldA);
+      let src = ldA, dst = ldB;
+      for (const f of filters) { f.uniforms.tex.value = src.texture; f.uniforms.time.value = t; draw(f, dst); [src, dst] = [dst, src]; }
+      const fu = mFin.uniforms;
+      fu.tex.value = src.texture; fu.grain.value = R.grain; fu.seed.value = Math.round(t * R.fps) * 17.0 % 1000;
+      if (api.overlay) { ovCtx.clearRect(0, 0, W, H); ovCtx.save(); api.overlay(ovCtx, t, W, H); ovCtx.restore(); ovTex.needsUpdate = true; fu.useOv.value = 1; } else fu.useOv.value = 0;
+      draw(mFin, null);
+    };
+    S.setApi = (a) => { api = typeof a === 'function' ? { update: a } : a; };
+    return S;
+  };
+
+  // Load fonts, build the style and return its stage. `K.run(canvas, style, { samples })`.
+  K.run = async (canvas, style, opts) => {
+    if (style.fonts && document.fonts) await Promise.all(style.fonts.map((f) => document.fonts.load(f).catch(() => null)));
+    const S = K.createStage(canvas, style, opts);
+    S.setApi(await style.build(S));
+    return S;
+  };
+
+  root.K = K;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script type="text/plain" id="lib-sound">
+// sound.js: a small synthesized sound kit for the style explainers. Plain Web Audio, no audio files.
+// Voiceover mode: SOUND.kit(ctx, { voiceover: true }) drops beds and music, plays anything marked minor
+// (play(..., { minor: true }), tone/noise { minor: true }, or scheduled inside k.withMinor(() => ...)) at about 60%
+// volume instead of full, and sits all effects a little lower, so the narration stays on top while the piece still
+// sounds alive. In the full mix, minor sounds play at full volume. Scores can read k.vo to branch further.
+// A style adds   explainerSound(k) { k.bed('room', 0, D); k.play('pop', 1.25); ... }   and the same
+// call schedules into a live AudioContext (the player) or an OfflineAudioContext (the video render).
+// Times are seconds on the explainer's own clock. Randomness is seeded, so every render is identical.
+(function () {
+  'use strict';
+  const SOUND = (window.SOUND = {});
+  const TINY = 1e-4;
+
+  // seeded random in [0,1), keyed by any string
+  function rand(key) {
+    let h = 2166136261;
+    for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 16777619); }
+    let a = h >>> 0 || 1;
+    return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
+
+  // note names to Hz: 'A4' = 440, 'C#5', 'Eb3'
+  const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  function hz(n) {
+    if (typeof n === 'number') return n;
+    const m = /^([A-G])([#b]?)(-?\d)$/.exec(n);
+    const semis = STEP[m[1]] + (m[2] === '#' ? 1 : m[2] === 'b' ? -1 : 0) + (Number(m[3]) - 4) * 12 - 9;
+    return 440 * Math.pow(2, semis / 12);
+  }
+  SOUND.hz = hz;
+
+  SOUND.kit = function (ctx, opts) {
+    const o = opts || {};
+    const VO = !!o.voiceover;
+    const MINOR = 0.6; // voiceover-mode volume for minor sounds
+    let inMinor = false;
+    const gainOf = (p, d) => (p.gain == null ? d : p.gain) * (VO && (p.minor || inMinor) ? MINOR : 1);
+    const T0 = (o.start || 0) - 0; // explainer time that maps to ctx time `base`
+    const base = ctx.currentTime + (o.delay || 0);
+    // Start times snap to the sample grid (+ a quarter sample): in Chrome a source started a hair off the grid can
+    // spike to about twice its set level.
+    const SR = ctx.sampleRate;
+    const at = (t) => (Math.round((base + (t - T0)) * SR) + 0.25) / SR;
+
+    // ---- buses: sfx, amb, music -> compressor -> master; one shared reverb send
+    const master = ctx.createGain(); master.gain.value = o.master == null ? 0.9 : o.master;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -16; comp.knee.value = 8; comp.ratio.value = 3; comp.attack.value = 0.004; comp.release.value = 0.18;
+    comp.connect(master); master.connect(o.dest || ctx.destination);
+    const bus = {};
+    for (const [name, g] of Object.entries({ sfx: VO ? 0.7 : 0.85, amb: 0.5, music: 0.45 })) { bus[name] = ctx.createGain(); bus[name].gain.value = g; bus[name].connect(comp); }
+
+    // generated room reverb: decaying stereo noise, darker toward the tail
+    const verb = ctx.createConvolver();
+    {
+      const secs = 1.6, n = Math.floor(secs * ctx.sampleRate), ir = ctx.createBuffer(2, n, ctx.sampleRate);
+      for (let c = 0; c < 2; c++) {
+        const r = rand('verb' + c), d = ir.getChannelData(c); let lp = 0;
+        for (let i = 0; i < n; i++) { const u = i / n; lp += (0.6 - 0.45 * u) * ((r() * 2 - 1) - lp); d[i] = lp * Math.pow(1 - u, 3); }
+      }
+      verb.buffer = ir;
+    }
+    const verbIn = ctx.createGain(); verbIn.gain.value = 0.9; verbIn.connect(verb); verb.connect(comp);
+
+    // seeded noise buffers: white, pink-ish and brown
+    const noiseBuf = {};
+    {
+      const n = Math.floor(2.5 * ctx.sampleRate);
+      for (const kind of ['white', 'pink', 'brown']) {
+        const b = ctx.createBuffer(1, n, ctx.sampleRate), d = b.getChannelData(0), r = rand('noise-' + kind);
+        let p0 = 0, p1 = 0, p2 = 0, br = 0;
+        for (let i = 0; i < n; i++) {
+          const w = r() * 2 - 1;
+          if (kind === 'white') d[i] = w;
+          else if (kind === 'pink') { p0 = 0.997 * p0 + 0.029 * w; p1 = 0.985 * p1 + 0.032 * w; p2 = 0.95 * p2 + 0.048 * w; d[i] = (p0 + p1 + p2 + w * 0.05) * 2.2; }
+          else { br = (br + 0.02 * w) / 1.02; d[i] = br * 3.2; }
+        }
+        noiseBuf[kind] = b;
+      }
+    }
+
+    // ---- automation helpers
+    // a value or [[dt, value], ...] from the voice start; ramps are exponential (frequencies)
+    function sweep(param, v, t) {
+      if (!Array.isArray(v)) { param.setValueAtTime(v, t); return; }
+      param.setValueAtTime(v[0][1], t + v[0][0]);
+      for (let i = 1; i < v.length; i++) param.exponentialRampToValueAtTime(Math.max(v[i][1], 1), t + v[i][0]);
+    }
+    // amplitude: linear attack to `gain`, optional hold, exponential release to silence by `dur`
+    function shape(param, t, gain, dur, a, hold) {
+      a = Math.min(a == null ? 0.004 : a, dur * 0.9);
+      hold = Math.min(hold || 0, dur - a);
+      param.setValueAtTime(0, t);
+      param.linearRampToValueAtTime(gain, t + a);
+      if (hold > 0) param.setValueAtTime(gain, t + a + hold);
+      param.exponentialRampToValueAtTime(TINY, t + dur);
+      param.setValueAtTime(0, t + dur + 0.001);
+    }
+    function out(node, p) {
+      const pan = ctx.createStereoPanner(); pan.pan.value = Math.max(-1, Math.min(1, p.pan || 0));
+      node.connect(pan); pan.connect(bus[p.bus || 'sfx']);
+      if (p.verb) { const s = ctx.createGain(); s.gain.value = p.verb; pan.connect(s); s.connect(verbIn); }
+    }
+    function filterNode(p, t) {
+      if (!p.filter) return null;
+      const f = ctx.createBiquadFilter(); f.type = p.filter; f.Q.value = p.q == null ? 1 : p.q;
+      sweep(f.frequency, p.f == null ? 1000 : p.f, t);
+      return f;
+    }
+
+    // Live playback from the middle of a piece: a long sound (a bed, a pad) that began before that point has a start
+    // time in the past, which Web Audio refuses. Pick it up now, at its held level, for the time it has left.
+    function late(t, dur, p) {
+      if (t >= ctx.currentTime) return null;   // never true in an offline render, so rendered sound is unchanged
+      const now = ctx.currentTime + 0.01;
+      const cut = now - t, left = dur - cut;
+      if (left < 0.08) return { skip: true };
+      const a = Math.min(0.05, left / 2);
+      return { t: now, dur: left, p: Object.assign({}, p, { a, hold: Math.max(0, Math.min(left - a - 0.02, (p.a == null ? 0.004 : p.a) + (p.hold || 0) - cut)) }) };
+    }
+
+    // ---- primitives
+    // tone(t, { f, type, dur, gain, a, hold, pan, verb, bus, filter, f2 (filter freq), q, detune })
+    function tone(time, p) {
+      let t = at(time), dur = p.dur || 0.2;
+      if (t + dur < ctx.currentTime || (time < T0 - 0.001 && dur < 1.5)) return;
+      const lt = late(t, dur, p); if (lt) { if (lt.skip) return; t = lt.t; dur = lt.dur; p = lt.p; }
+      const osc = ctx.createOscillator(); osc.type = p.type || 'sine';
+      sweep(osc.frequency, Array.isArray(p.f) ? p.f.map(([d, v]) => [d, hz(v)]) : hz(p.f || 440), t);
+      if (p.detune) osc.detune.value = p.detune;
+      const g = ctx.createGain(); shape(g.gain, t, gainOf(p, 0.3), dur, p.a, p.hold);
+      let node = osc;
+      if (p.filter) { const f = ctx.createBiquadFilter(); f.type = p.filter; f.Q.value = p.q == null ? 0.8 : p.q; sweep(f.frequency, p.f2 || 2000, t); osc.connect(f); node = f; }
+      node.connect(g); out(g, p);
+      osc.start(t); osc.stop(t + dur + 0.02);
+    }
+    // noise(t, { dur, color, filter, f, q, gain, a, hold, pan, verb, bus, rate })
+    function noise(time, p) {
+      let t = at(time), dur = p.dur || 0.2;
+      if (t + dur < ctx.currentTime || (time < T0 - 0.001 && dur < 1.5)) return;
+      const lt = late(t, dur, p); if (lt) { if (lt.skip) return; t = lt.t; dur = lt.dur; p = lt.p; }
+      const src = ctx.createBufferSource(); src.buffer = noiseBuf[p.color || 'white']; src.loop = true;
+      if (p.rate) src.playbackRate.value = p.rate;
+      const g = ctx.createGain(); shape(g.gain, t, gainOf(p, 0.3), dur, p.a, p.hold);
+      const f = filterNode(p, t);
+      if (f) { src.connect(f); f.connect(g); } else src.connect(g);
+      out(g, p);
+      const off = rand('off' + time + (p.f || ''))() * 2;
+      src.start(t, off); src.stop(t + dur + 0.02);
+    }
+
+    // ---- named sounds. play(name, t, opts): opts.gain scales the whole sound, opts.pan places it.
+    const S = {
+      // UI / motion graphics
+      pop: (t, o) => { tone(t, { f: [[0, o.f || 620], [0.07, (o.f || 620) * 0.45]], dur: 0.1, gain: 0.32 * o.g, pan: o.pan }); noise(t, { dur: 0.012, filter: 'highpass', f: 3000, gain: 0.12 * o.g, pan: o.pan }); },
+      tick: (t, o) => noise(t, { dur: 0.018, filter: 'bandpass', f: o.f || 4200, q: 2.5, gain: 0.3 * o.g, pan: o.pan }),
+      click: (t, o) => { tone(t, { f: o.f || 1900, type: 'square', dur: 0.02, gain: 0.08 * o.g, filter: 'lowpass', f2: 3000, pan: o.pan }); noise(t, { dur: 0.01, filter: 'highpass', f: 2500, gain: 0.15 * o.g, pan: o.pan }); },
+      tock: (t, o) => { tone(t, { f: o.f || 820, dur: 0.07, gain: 0.25 * o.g, pan: o.pan }); noise(t, { dur: 0.05, filter: 'bandpass', f: o.f || 820, q: 9, gain: 0.35 * o.g, pan: o.pan }); },
+      blip: (t, o) => tone(t, { f: o.f || 'E6', type: o.type || 'square', dur: o.dur || 0.07, gain: 0.07 * o.g, a: 0.002, hold: (o.dur || 0.07) * 0.6, pan: o.pan }),
+      whoosh: (t, o) => { const d = o.dur || 0.45; noise(t, { dur: d, color: 'pink', filter: 'bandpass', f: [[0, 350], [d * 0.55, o.top || 2600], [d, 700]], q: 0.9, gain: 0.32 * o.g, a: d * 0.5, pan: o.pan, verb: 0.15 }); },
+      swish: (t, o) => { const d = o.dur || 0.18; noise(t, { dur: d, filter: 'highpass', f: [[0, 1800], [d, 5200]], q: 0.7, gain: 0.22 * o.g, a: d * 0.35, pan: o.pan }); },
+      riser: (t, o) => { const d = o.dur || 0.8; noise(t, { dur: d, color: 'pink', filter: 'bandpass', f: [[0, 300], [d, 4000]], q: 1.2, gain: 0.25 * o.g, a: d * 0.95, pan: o.pan, verb: 0.2 }); tone(t, { f: [[0, 180], [d, 720]], type: 'triangle', dur: d, gain: 0.06 * o.g, a: d * 0.9 }); },
+      thud: (t, o) => { tone(t, { f: [[0, o.f || 130], [0.16, 42]], dur: 0.26, gain: 0.55 * o.g, pan: o.pan }); noise(t, { dur: 0.09, color: 'brown', filter: 'lowpass', f: 500, gain: 0.35 * o.g, pan: o.pan }); },
+      impact: (t, o) => { S.thud(t, o); noise(t, { dur: 0.7, color: 'pink', filter: 'lowpass', f: [[0, 2400], [0.6, 300]], gain: 0.3 * o.g, verb: 0.35, pan: o.pan }); },
+      stamp: (t, o) => { S.thud(t, { ...o, f: 160 }); noise(t, { dur: 0.05, filter: 'bandpass', f: 1300, q: 1.2, gain: 0.4 * o.g, pan: o.pan }); noise(t + 0.004, { dur: 0.012, filter: 'highpass', f: 3500, gain: 0.25 * o.g, pan: o.pan }); },
+      ding: (t, o) => { const f = hz(o.f || 'E6'); tone(t, { f, dur: 1.3, gain: 0.2 * o.g, verb: 0.3, pan: o.pan }); tone(t, { f: f * 2.76, dur: 0.5, gain: 0.05 * o.g, verb: 0.3, pan: o.pan }); },
+      success: (t, o) => { S.ding(t, { ...o, f: o.f || 'C6' }); S.ding(t + 0.09, { ...o, f: hz(o.f || 'C6') * 1.5, g: o.g * 0.9 }); },
+      error: (t, o) => { tone(t, { f: o.f || 'A3', type: 'square', dur: 0.13, gain: 0.09 * o.g, hold: 0.08, filter: 'lowpass', f2: 1400, pan: o.pan }); tone(t + 0.15, { f: hz(o.f || 'A3') * 0.8, type: 'square', dur: 0.22, gain: 0.09 * o.g, hold: 0.14, filter: 'lowpass', f2: 1200, pan: o.pan }); },
+      buzz: (t, o) => { const d = o.dur || 0.3; tone(t, { f: o.f || 110, type: 'sawtooth', dur: d, gain: 0.12 * o.g, hold: d * 0.7, filter: 'lowpass', f2: 900, pan: o.pan }); tone(t, { f: (o.f || 110) * 1.01, type: 'sawtooth', dur: d, gain: 0.1 * o.g, hold: d * 0.7, filter: 'lowpass', f2: 900, pan: o.pan }); },
+      sparkle: (t, o) => { const r = rand('sparkle' + t), notes = ['C6', 'D6', 'E6', 'G6', 'A6', 'C7']; for (let i = 0; i < (o.n || 6); i++) { const ti = t + i * 0.04 + r() * 0.01, f = hz(notes[Math.floor(r() * notes.length)]), pan = r() * 1.2 - 0.6; tone(ti, { f, dur: 0.6, gain: 0.04 * o.g, a: 0.002, verb: 0.35, pan }); tone(ti, { f: f * 2.76, dur: 0.2, gain: 0.012 * o.g, a: 0.002, pan }); } },
+      glitch: (t, o) => { const r = rand('glitch' + t); for (let i = 0; i < 7; i++) tone(t + i * 0.022, { f: 200 + r() * 1800, type: 'square', dur: 0.02, gain: 0.07 * o.g, a: 0.001, hold: 0.015, pan: r() * 1.4 - 0.7 }); noise(t, { dur: 0.16, filter: 'bandpass', f: 2500, q: 0.6, gain: 0.12 * o.g }); },
+      shutter: (t, o) => { S.click(t, o); noise(t + 0.06, { dur: 0.04, filter: 'bandpass', f: 2200, q: 1, gain: 0.2 * o.g, pan: o.pan }); },
+      count: (t, o) => S.tick(t, { ...o, f: o.f || 5200, g: o.g * 0.7 }),
+
+      // hand-made media
+      // stroke: a pen/marker/chalk/pencil stroke over `dur` seconds. material sets the surface sound.
+      stroke: (t, o) => {
+        const d = o.dur || 0.4, m = o.material || 'marker', r = rand('stroke' + m + t);
+        const M = {
+          marker: { f: 2900, q: 2.2, g: 0.16, grain: 0.05 },
+          chalk: { f: 1700, q: 0.6, g: 0.22, grain: 0.028 },
+          pencil: { f: 4600, q: 0.8, g: 0.16, grain: 0.04, filter: 'highpass' },
+          pen: { f: 4200, q: 1.6, g: 0.08, grain: 0.06 },
+          brush: { f: 900, q: 0.5, g: 0.1, grain: 0.09, color: 'pink' },
+          sharpie: { f: 2400, q: 1.4, g: 0.2, grain: 0.045 },
+        }[m];
+        for (let x = 0; x < d; x += M.grain * (0.7 + r() * 0.6)) {
+          const gd = M.grain * (0.8 + r() * 0.9);
+          noise(t + x, { dur: gd, color: M.color, filter: M.filter || 'bandpass', f: M.f * (0.8 + r() * 0.4), q: M.q, gain: M.g * o.g * (0.6 + r() * 0.5), a: gd * 0.3, pan: (o.pan || 0) + (r() - 0.5) * 0.2 });
+        }
+      },
+      // paper: picking up / slapping down / turning a sheet
+      paper: (t, o) => { const d = o.dur || 0.35, r = rand('paper' + t); for (let x = 0; x < d; x += 0.025 + r() * 0.03) noise(t + x, { dur: 0.05, filter: 'bandpass', f: 1200 + r() * 2600, q: 0.9, gain: 0.12 * o.g * (1 - x / d * 0.5), pan: o.pan }); },
+      slap: (t, o) => { noise(t, { dur: 0.07, filter: 'highpass', f: 900, gain: 0.45 * o.g, a: 0.001, pan: o.pan }); tone(t, { f: [[0, 180], [0.06, 70]], dur: 0.1, gain: 0.25 * o.g, pan: o.pan }); },
+      tape: (t, o) => { noise(t, { dur: o.dur || 0.5, filter: 'bandpass', f: [[0, 900], [o.dur || 0.5, 2200]], q: 1.8, gain: 0.18 * o.g, a: 0.02, pan: o.pan }); },
+      press: (t, o) => { S.thud(t, { ...o, f: 95, g: o.g * 0.9 }); noise(t + 0.01, { dur: 0.25, color: 'brown', filter: 'lowpass', f: 700, gain: 0.25 * o.g, pan: o.pan }); },
+      roller: (t, o) => { const d = o.dur || 0.6; noise(t, { dur: d, color: 'brown', filter: 'bandpass', f: 380, q: 1.5, gain: 0.3 * o.g, a: 0.05, hold: d * 0.6, pan: o.pan }); for (let x = 0; x < d; x += 0.07) S.tock(t + x, { f: 300, g: o.g * 0.15, pan: o.pan }); },
+      erase: (t, o) => { const d = o.dur || 0.6, r = rand('erase' + t); for (let x = 0; x < d; x += 0.06 + r() * 0.04) noise(t + x, { dur: 0.08, color: 'pink', filter: 'bandpass', f: 700 + r() * 500, q: 0.8, gain: 0.22 * o.g, a: 0.03, pan: (r() - 0.5) * 0.5 }); },
+
+      // machines and screens
+      key: (t, o) => { const r = rand('key' + t); noise(t, { dur: 0.025, filter: 'bandpass', f: 2600 + r() * 1200, q: 2, gain: 0.25 * o.g, a: 0.001, pan: o.pan }); tone(t, { f: 160 + r() * 40, dur: 0.04, gain: 0.12 * o.g, pan: o.pan }); },
+      typing: (t, o) => { const r = rand('typing' + t), n = o.n || 8, rate = o.rate || 0.09; for (let i = 0; i < n; i++) S.key(t + i * rate * (0.75 + r() * 0.5), { g: o.g * (0.7 + r() * 0.4), pan: o.pan }); },
+      typebar: (t, o) => { S.key(t, o); noise(t + 0.008, { dur: 0.03, filter: 'bandpass', f: 1100, q: 4, gain: 0.35 * o.g, pan: o.pan }); },
+      bell: (t, o) => S.ding(t, { ...o, f: o.f || 'A6' }),
+      boot: (t, o) => { tone(t, { f: [[0, 80], [0.35, 1600]], type: 'sine', dur: 0.5, gain: 0.08 * o.g, a: 0.3 }); S.blip(t + 0.45, { ...o, f: 'C6', dur: 0.12 }); },
+      crtOn: (t, o) => { noise(t, { dur: 0.25, filter: 'highpass', f: 2000, gain: 0.2 * o.g, a: 0.001 }); tone(t, { f: 15700, dur: 1.5, gain: 0.02 * o.g, a: 0.1, hold: 1 }); S.thud(t, { ...o, f: 90, g: o.g * 0.5 }); },
+      neon: (t, o) => { const d = o.dur || 0.25, r = rand('neon' + t); for (let x = 0; x < d; x += 0.035 + r() * 0.04) tone(t + x, { f: 120, type: 'sawtooth', dur: 0.03, gain: 0.3 * o.g * (0.5 + r() * 0.5), filter: 'bandpass', f2: 1200, q: 1.2, pan: o.pan }); },
+      // chip (8-bit console) sounds: raw square/triangle, no filtering
+      coin: (t, o) => { tone(t, { f: 'B5', type: 'square', dur: 0.07, gain: 0.07 * o.g, a: 0.001, hold: 0.06 }); tone(t + 0.07, { f: 'E6', type: 'square', dur: 0.3, gain: 0.07 * o.g, a: 0.001, hold: 0.1 }); },
+      jump: (t, o) => tone(t, { f: [[0, 260], [0.16, 820]], type: 'square', dur: 0.18, gain: 0.07 * o.g, a: 0.001, hold: 0.12 }),
+      hurt: (t, o) => { tone(t, { f: [[0, 600], [0.25, 90]], type: 'square', dur: 0.28, gain: 0.08 * o.g, a: 0.001, hold: 0.2 }); noise(t, { dur: 0.2, filter: 'lowpass', f: 1800, gain: 0.15 * o.g, rate: 0.25 }); },
+      powerup: (t, o) => ['C5', 'E5', 'G5', 'C6', 'E6', 'G6', 'C7'].forEach((n, i) => tone(t + i * 0.045, { f: n, type: 'square', dur: 0.06, gain: 0.06 * o.g, a: 0.001, hold: 0.05 })),
+      select: (t, o) => { S.blip(t, { ...o, f: 'A5', dur: 0.04 }); S.blip(t + 0.05, { ...o, f: 'E6', dur: 0.05 }); },
+      text: (t, o) => { const n = o.n || 10, rate = o.rate || 0.05; for (let i = 0; i < n; i++) tone(t + i * rate, { f: i % 2 ? 'C6' : 'G5', type: 'square', dur: 0.025, gain: 0.04 * o.g, a: 0.001, hold: 0.015 }); },
+    };
+
+    function play(name, t, opts) {
+      const fn = S[name];
+      if (!fn) throw new Error('unknown sound: ' + name);
+      const o2 = Object.assign({}, opts); o2.g = o2.gain == null ? 1 : o2.gain;
+      if (opts && opts.minor) withMinor(() => fn(t, o2)); else fn(t, o2);
+    }
+
+    // everything scheduled inside fn counts as minor (quieter in voiceover mode)
+    function withMinor(fn) { const was = inMinor; inMinor = true; try { fn(); } finally { inMinor = was; } }
+
+    // ---- beds: continuous sound under a stretch of time. bed(name, t0, t1, opts)
+    function bed(name, t0, t1, p) {
+      if (VO) return;
+      p = p || {}; const g = p.gain == null ? 1 : p.gain, d = t1 - t0, fade = Math.min(0.4, d / 4);
+      const long = (q) => Object.assign({ dur: d, a: fade, hold: d - fade * 2, bus: 'amb' }, q);
+      if (name === 'room') noise(t0, long({ color: 'brown', filter: 'lowpass', f: 320, gain: 0.12 * g }));
+      else if (name === 'hiss') noise(t0, long({ color: 'pink', filter: 'highpass', f: 5000, gain: 0.02 * g }));
+      else if (name === 'hum') { tone(t0, long({ f: 60, gain: 0.05 * g })); tone(t0, long({ f: 120, gain: 0.025 * g })); tone(t0, long({ f: 180, type: 'triangle', gain: 0.012 * g })); }
+      else if (name === 'rain') { noise(t0, long({ color: 'pink', filter: 'bandpass', f: 2500, q: 0.4, gain: 0.08 * g })); const r = rand('rain'); for (let x = 0; x < d; x += 0.04 + r() * 0.08) noise(t0 + x, { dur: 0.01, filter: 'highpass', f: 4000, gain: 0.04 * g * r(), bus: 'amb', pan: r() * 1.6 - 0.8 }); }
+      else if (name === 'projector') { noise(t0, long({ color: 'pink', filter: 'highpass', f: 3000, gain: 0.03 * g })); for (let x = 0; x < d; x += 1 / 24) S.tock(t0 + x, { f: 700, g: 0.04 * g, pan: 0.3 }); }
+      else if (name === 'vinyl') { noise(t0, long({ color: 'pink', filter: 'bandpass', f: 1500, q: 0.5, gain: 0.025 * g })); const r = rand('vinyl'); for (let x = 0; x < d; x += 0.08 + r() * 0.4) noise(t0 + x, { dur: 0.006, filter: 'highpass', f: 2500, gain: 0.08 * g * r(), bus: 'amb' }); }
+      else throw new Error('unknown bed: ' + name);
+    }
+
+    // ---- music: optional light beds that sit under the effects. music(name, t0, t1, { bpm, chords, gain })
+    // chords: list of note arrays, one per bar, cycled. e.g. [['C4','E4','G4','B4'], ['A3','C4','E4','G4']]
+    function music(name, t0, t1, p) {
+      if (VO) return;
+      p = p || {}; const g = p.gain == null ? 1 : p.gain, bpm = p.bpm || 100, beat = 60 / bpm, bar = beat * 4;
+      const chords = p.chords || [['C4', 'E4', 'G4', 'B4'], ['A3', 'C4', 'E4', 'G4'], ['F3', 'A3', 'C4', 'E4'], ['G3', 'B3', 'D4', 'F4']];
+      let i = 0;
+      for (let t = t0; t < t1 - 0.05; t += bar, i++) {
+        const ch = chords[i % chords.length], len = Math.min(bar, t1 - t);
+        if (name === 'pad' || name === 'pulse') ch.forEach((n, k) => { tone(t, { f: n, type: 'triangle', dur: len + 0.3, gain: 0.035 * g, a: 0.25, hold: len - 0.3, bus: 'music', filter: 'lowpass', f2: 1400, pan: (k - 1.5) * 0.25, verb: 0.25 }); tone(t, { f: hz(n) * 1.004, type: 'sine', dur: len + 0.3, gain: 0.03 * g, a: 0.3, hold: len - 0.3, bus: 'music' }); });
+        if (name === 'pulse') for (let b = 0; b < 4 && t + b * beat < t1 - 0.05; b++) {
+          const tb = t + b * beat;
+          tone(tb, { f: [[0, 110], [0.1, 50]], dur: 0.18, gain: (b % 2 ? 0.16 : 0.26) * g, bus: 'music' });
+          noise(tb + beat / 2, { dur: 0.04, filter: 'highpass', f: 7000, gain: 0.05 * g, bus: 'music' });
+          tone(tb + beat / 2, { f: hz(ch[0]) / 2, type: 'triangle', dur: beat * 0.45, gain: 0.08 * g, bus: 'music' });
+        }
+        if (name === 'chip') for (let s = 0; s < 8 && t + s * beat / 2 < t1 - 0.05; s++) {
+          const ts = t + s * beat / 2;
+          tone(ts, { f: hz(ch[0]) / 2, type: 'triangle', dur: beat * 0.45, gain: 0.12 * g, a: 0.001, hold: beat * 0.35, bus: 'music' });
+          tone(ts, { f: ch[[0, 1, 2, 3, 2, 1, 2, 3][s]], type: 'square', dur: beat * 0.4, gain: 0.03 * g, a: 0.001, hold: beat * 0.25, bus: 'music' });
+        }
+      }
+    }
+
+    return { play, bed, music, tone, noise, withMinor, hz, vo: VO, sounds: Object.keys(S) };
+  };
+
+  // Live playback for a player: SOUND.live(scoreFn, fromT, { voiceover, master }) starts the score from explainer time
+  // fromT right now and returns stop(). Call stop() on pause or seek, and SOUND.live again on play.
+  SOUND.live = function (fn, fromT, opts) {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    fn(SOUND.kit(ctx, Object.assign({}, opts, { start: fromT || 0, delay: 0.03 })));
+    return () => { try { ctx.close(); } catch (e) {} };
+  };
+
+  // Render a style's explainerSound into an OfflineAudioContext; returns interleaved float stereo.
+  SOUND.renderOffline = async function (fn, duration, sampleRate, kitOpts) {
+    const sr = sampleRate || 48000, len = Math.ceil(duration * sr);
+    const ctx = new OfflineAudioContext(2, len, sr);
+    fn(SOUND.kit(ctx, kitOpts || {}));
+    const buf = await ctx.startRendering();
+    const L = buf.getChannelData(0), R = buf.getChannelData(1), inter = new Float32Array(len * 2);
+    let peak = 0;
+    for (let i = 0; i < len; i++) { inter[2 * i] = L[i]; inter[2 * i + 1] = R[i]; peak = Math.max(peak, Math.abs(L[i]), Math.abs(R[i])); }
+    return { inter, peak, frames: len, sr };
+  };
+})();
+
+</script>
+<script type="text/plain" id="lib-strokefont">
+/*
+ * strokefont.js - a single-stroke (centre-line) rounded sans for tube lettering.
+ *
+ * Classic script, no dependencies. Sets a global `STROKEFONT` (browser and Node).
+ *
+ *   STROKEFONT.layout(text, opts) -> { strokes, width, height, glyphs }
+ *     opts.size     cap height in output units (1)
+ *     opts.spacing  extra gap between letters, fraction of size (0.18)
+ *     opts.lineGap  gap between lines, fraction of size (0.45)
+ *     opts.align    'left' | 'center' | 'right' ('center'); x = 0 is the left
+ *                   edge, the centre or the right edge of the block. The block
+ *                   is always centred on y = 0. y is up.
+ *     opts.round    corner fillet radius, fraction of size (0.09)
+ *     opts.step     max distance between output points, fraction of size (0.03)
+ *     strokes[i] = { points: [[x, y], ...], closed, glyph, char }
+ *                   points are centre-line samples, evenly spaced by arc length
+ *                   between corner tips, corners already filleted. A closed
+ *                   stroke does not repeat its first point. `glyph` is the
+ *                   index of the character in `text`.
+ *     glyphs[i]  = { char, x, y, w, strokeIndexes }  one per character of
+ *                   `text` (line breaks included, so glyphs[stroke.glyph]
+ *                   works); x, y = left end of the baseline, w = ink width.
+ *     width, height = size of the block of centre lines (add the tube width).
+ *   STROKEFONT.length(stroke) -> arc length of a stroke (or of a points array)
+ *   STROKEFONT.glyphs -> { 'A': { d, w, strokes }, ... }  d = path in the DSL
+ *                   below, w = ink width, strokes = number of strokes
+ *
+ * Characters: A-Z (lowercase maps to uppercase), 0-9, . , ! ? - + : ' / & % # @ =
+ * and space. Anything else leaves a space.
+ *
+ * Glyphs live on a grid where the cap height is 1 and the baseline is y = 0
+ * (y up). Every glyph is a few centre-line strokes written in a small DSL:
+ *
+ *   M x y                 start a new stroke at a point
+ *   L x y                 line to a point (the corner there gets filleted)
+ *   A cx cy rx ry a0 a1   elliptical arc, degrees, a1 > a0 = counter-clockwise
+ *   CW  cx cy rx ry       wrap around an ellipse clockwise / counter-clockwise,
+ *   CCW cx cy rx ry       like a belt round a pulley: it is entered and left
+ *                         along tangents worked out from its neighbours
+ *   FROM a / TO a         start / end a wrapped ellipse at a fixed angle
+ *   X x y                 join two wrapped ellipses at their crossing nearest
+ *                         (x, y) instead of along a tangent (the waist of a 3)
+ *   R k                   scale the fillet of the corner just drawn (0 = sharp)
+ *   Z                     close the stroke
+ *   ;                     end the stroke (the next arc starts a new one)
+ */
+(function (root) {
+  'use strict';
+
+  var DEG = Math.PI / 180, TAU = Math.PI * 2;
+
+  // Letter fitting, in cap heights. `target` is the gap between two straight
+  // stems before the caller's `spacing` is added.
+  var FIT = { target: 0.27, depth: 0.36, min: 0.19, bands: 21, band: 0.06, space: 0.46, round: 0.09 };
+
+  var DEFS = {
+    'A': 'M 0 0 L .41 1.03 L .82 0  M .119 .3 L .701 .3',
+    'B': 'M 0 .53 CW .37 .265 .25 .265 L 0 0 L 0 1 CW .335 .765 .225 .235 TO -90',
+    'C': 'A .44 .5 .44 .512 46 314',
+    'D': 'M 0 .5 L 0 1 CW .30 .5 .46 .5 L 0 0 Z',
+    'E': 'M .56 1 L 0 1 L 0 0 L .56 0  M 0 .52 L .47 .52',
+    'F': 'M .54 1 L 0 1 L 0 0  M 0 .5 L .44 .5',
+    'G': 'A .44 .5 .44 .512 46 356 R .4 L .46 .464',
+    'H': 'M 0 0 L 0 1  M .70 0 L .70 1  M 0 .51 L .70 .51',
+    'I': 'M 0 0 L 0 1',
+    'J': 'M .44 1 CW .215 .258 .225 .27 TO 200',
+    'K': 'M 0 0 L 0 1  M .60 1 L 0 .47 L .66 0',
+    'L': 'M 0 1 L 0 0 L .52 0',
+    'M': 'M 0 0 L 0 1.03 L .46 .18 L .92 1.03 L .92 0',
+    'N': 'M 0 0 L 0 1.03 L .74 -.03 L .74 1',
+    'O': 'A .44 .5 .44 .512 90 450 Z',
+    'P': 'M 0 0 L 0 1 CW .345 .735 .255 .265 L 0 .47',
+    'Q': 'A .44 .5 .44 .512 90 450 Z  M .54 .27 L .88 -.07',
+    'R': 'M 0 0 L 0 1 CW .345 .745 .255 .255 L 0 .49  M .30 .49 L .62 0',
+    'S': 'CCW .30 .786 .262 .226 FROM 38 CW .30 .238 .30 .25 TO 218',
+    'T': 'M 0 1 L .72 1  M .36 1 L .36 0',
+    'U': 'M 0 1 CCW .35 .338 .35 .35 L .70 1',
+    'V': 'M 0 1 L .40 -.03 L .80 1',
+    'W': 'M 0 1 L .30 -.03 L .60 1.03 L .90 -.03 L 1.20 1',
+    'X': 'M 0 0 L .72 1  M 0 1 L .72 0',
+    'Y': 'M 0 1 L .38 .44 L .76 1  M .38 .44 L .38 0',
+    'Z': 'M 0 1 L .68 1 L 0 0 L .68 0',
+    '0': 'A .31 .5 .31 .512 90 450 Z',
+    '1': 'M 0 .77 L .24 1.01 L .24 0',
+    '2': 'CW .29 .715 .29 .297 FROM 155 L 0 0 L .60 0',
+    '3': 'CW .28 .765 .26 .247 FROM 150 X .2 .52 CW .29 .263 .30 .275 TO 210',
+    '4': 'M .50 0 L .50 1.03 L 0 .3 L .70 .3',
+    '5': 'M .55 1 L .085 1 L .071 .538 CW .29 .31 .31 .322 TO 210',
+    '6': 'A .35 .312 .35 .70 48 180 A .31 .312 .31 .324 180 540',
+    '7': 'M 0 1 L .60 1 L .20 0',
+    '8': 'A .30 .771 .25 .241 -90 270 A .30 .259 .30 .271 90 -270 Z',
+    '9': 'A .27 .688 .35 .70 228 360 A .31 .688 .31 .324 0 360',
+    '.': 'A .03 .03 .03 .03 0 360 Z',
+    ',': 'M .08 .05 L 0 -.16',
+    '!': 'M .03 1 L .03 .36 ; A .03 .03 .03 .03 0 360 Z',
+    '?': 'CW .245 .767 .245 .245 FROM 160 CCW .395 .40 .15 .15 L .245 .37 ; A .245 .03 .03 .03 0 360 Z',
+    '-': 'M 0 .44 L .34 .44',
+    '+': 'M 0 .46 L .50 .46  M .25 .71 L .25 .21',
+    ':': 'A .03 .03 .03 .03 0 360 Z  A .03 .60 .03 .03 0 360 Z',
+    '\'': 'M 0 1 L 0 .76',
+    '/': 'M 0 0 L .38 1',
+    '&': 'M .72 0 CW .31 .812 .17 .20 CCW .29 .258 .29 .27 L .70 .50',
+    '%': 'A .155 .815 .155 .185 90 450 Z  A .895 .185 .155 .185 90 450 Z  M .31 0 L .74 1',
+    '#': 'M .17 0 L .29 1  M .53 0 L .65 1  M .03 .33 L .75 .33  M .07 .67 L .79 .67',
+    '@': 'M .6796 .69 L .6796 .5 A .4896 .5 .19 .19 0 -360 L .6796 .33 A .8296 .33 .15 .15 180 332 A .51 .5 .512 .512 -28 300',
+    '=': 'M 0 .64 L .50 .64  M 0 .30 L .50 .30'
+  };
+
+  var ALIAS = { '’': '\'', '‘': '\'', '–': '-', '—': '-', '−': '-', '×': 'X' };
+
+  // ---------------------------------------------------------------- parser
+
+  function parse(d) {
+    var tok = d.trim().split(/[\s,]+/), i = 0, strokes = [], cur = null, last = null;
+    function num() { return parseFloat(tok[i++]); }
+    function add(node) {
+      if (!cur) { cur = { nodes: [], closed: false }; strokes.push(cur); }
+      node.k = 1; cur.nodes.push(node); last = node;
+    }
+    while (i < tok.length) {
+      var c = tok[i++];
+      if (c === 'M') { cur = null; add({ t: 'P', x: num(), y: num() }); }
+      else if (c === 'L') add({ t: 'P', x: num(), y: num() });
+      else if (c === 'A') add({ t: 'A', cx: num(), cy: num(), rx: num(), ry: num(), a0: num() * DEG, a1: num() * DEG });
+      else if (c === 'CW' || c === 'CCW') add({ t: 'B', cx: num(), cy: num(), rx: num(), ry: num(), dir: c === 'CCW' ? 1 : -1 });
+      else if (c === 'FROM') last.from = num() * DEG;
+      else if (c === 'TO') last.to = num() * DEG;
+      else if (c === 'X') last.cusp = [num(), num()];
+      else if (c === 'R') last.k = num();
+      else if (c === 'Z') { cur.closed = true; cur = null; }
+      else if (c === ';') cur = null;
+      else if (c !== '') throw new Error('strokefont: bad token "' + c + '" in "' + d + '"');
+    }
+    return strokes;
+  }
+
+  // -------------------------------------------------------------- geometry
+
+  function ept(e, a) { return [e.cx + e.rx * Math.cos(a), e.cy + e.ry * Math.sin(a)]; }
+
+  // Angle at which a tangent through point p touches ellipse e, for a path that
+  // runs round e in direction dir and is arriving from p (entering) or leaving
+  // towards p.
+  function tangentAngle(e, p, dir, entering) {
+    var ux = (p[0] - e.cx) / e.rx, uy = (p[1] - e.cy) / e.ry;
+    var D = Math.sqrt(ux * ux + uy * uy), beta = D > 1 ? Math.acos(1 / D) : 0;
+    return Math.atan2(uy, ux) + (entering ? dir : -dir) * beta;
+  }
+
+  // Common tangent from ellipse e1 (leaving) to ellipse e2 (arriving).
+  function mutual(e1, e2) {
+    var a2 = Math.atan2(e1.cy - e2.cy, e1.cx - e2.cx), a1 = 0;
+    for (var i = 0; i < 80; i++) {
+      a1 = tangentAngle(e1, ept(e2, a2), e1.dir, false);
+      a2 = tangentAngle(e2, ept(e1, a1), e2.dir, true);
+    }
+    return [a1, a2];
+  }
+
+  // Crossing of two ellipses nearest to a hint point, as an angle on each.
+  function crossing(e1, e2, hint) {
+    function f(a) {
+      var p = ept(e1, a), u = (p[0] - e2.cx) / e2.rx, v = (p[1] - e2.cy) / e2.ry;
+      return u * u + v * v - 1;
+    }
+    var N = 720, best = null, bestD = Infinity;
+    for (var i = 0; i < N; i++) {
+      var lo = i * TAU / N, hi = (i + 1) * TAU / N, flo = f(lo);
+      if (flo * f(hi) > 0) continue;
+      for (var j = 0; j < 50; j++) {
+        var mid = (lo + hi) / 2;
+        if (flo * f(mid) <= 0) hi = mid; else { lo = mid; flo = f(lo); }
+      }
+      var p = ept(e1, lo), d = Math.pow(p[0] - hint[0], 2) + Math.pow(p[1] - hint[1], 2);
+      if (d < bestD) { bestD = d; best = [lo, Math.atan2((p[1] - e2.cy) / e2.ry, (p[0] - e2.cx) / e2.rx)]; }
+    }
+    if (!best) throw new Error('strokefont: ellipses do not cross');
+    return best;
+  }
+
+  function nodeEnd(n) { return n.t === 'P' ? [n.x, n.y] : ept(n, n.a1); }
+  function nodeStart(n) { return n.t === 'P' ? [n.x, n.y] : ept(n, n.a0); }
+
+  // Turn one parsed stroke into line / arc segments.
+  function segments(stroke) {
+    var nodes = stroke.nodes, n = nodes.length, closed = stroke.closed, i, nd;
+    for (i = 0; i < n; i++) {
+      nd = nodes[i];
+      if (nd.t !== 'B') continue;
+      var prev = i > 0 ? nodes[i - 1] : (closed ? nodes[n - 1] : null);
+      var next = i < n - 1 ? nodes[i + 1] : (closed ? nodes[0] : null);
+      var a0, a1;
+      if (nd.from != null) a0 = nd.from;
+      else if (prev.t === 'B') a0 = (prev.cusp ? crossing(prev, nd, prev.cusp) : mutual(prev, nd))[1];
+      else a0 = tangentAngle(nd, nodeEnd(prev), nd.dir, true);
+      if (nd.to != null) a1 = nd.to;
+      else if (next.t === 'B') a1 = (nd.cusp ? crossing(nd, next, nd.cusp) : mutual(nd, next))[0];
+      else a1 = tangentAngle(nd, next.t === 'P' ? [next.x, next.y] : ept(next, next.a0), nd.dir, false);
+      if (nd.dir > 0) { while (a1 < a0 - 1e-9) a1 += TAU; while (a1 > a0 + TAU + 1e-9) a1 -= TAU; }
+      else { while (a1 > a0 + 1e-9) a1 -= TAU; while (a1 < a0 - TAU - 1e-9) a1 += TAU; }
+      nd.a0 = a0; nd.a1 = a1;
+    }
+    var segs = [], pen = null, start = null, prevK = 1;
+    function line(p, q, k) {
+      if (Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1]) > 2e-3) segs.push({ p0: p, p1: q, k: k });
+      else if (segs.length) segs[segs.length - 1].k = k;
+    }
+    for (i = 0; i < n; i++) {
+      nd = nodes[i];
+      if (nd.t === 'P') {
+        var p = [nd.x, nd.y];
+        if (pen) line(pen, p, nd.k); else start = p;
+        pen = p;
+      } else {
+        var s = nodeStart(nd);
+        if (pen) line(pen, s, prevK); else start = s;
+        segs.push({ e: nd, a0: nd.a0, a1: nd.a1, k: nd.k });
+        pen = nodeEnd(nd);
+      }
+      prevK = nd.k;
+    }
+    if (closed) line(pen, start, nodes[0].k);
+    return segs;
+  }
+
+  function segTangent(s, atEnd) {
+    var x, y;
+    if (s.e) {
+      var a = atEnd ? s.a1 : s.a0, sg = s.a1 >= s.a0 ? 1 : -1;
+      x = -s.e.rx * Math.sin(a) * sg; y = s.e.ry * Math.cos(a) * sg;
+    } else { x = s.p1[0] - s.p0[0]; y = s.p1[1] - s.p0[1]; }
+    var l = Math.sqrt(x * x + y * y) || 1;
+    return [x / l, y / l];
+  }
+
+  // Segments -> fine polyline plus the list of corners that need a fillet.
+  function flatten(segs, closed) {
+    var pts = [], corners = [];
+    function push(p) {
+      var q = pts[pts.length - 1];
+      if (!q || Math.abs(q[0] - p[0]) + Math.abs(q[1] - p[1]) > 1e-7) pts.push(p);
+    }
+    for (var j = 0; j < segs.length; j++) {
+      var s = segs[j];
+      if (s.e) {
+        var sweep = s.a1 - s.a0, m = Math.max(4, Math.ceil(Math.abs(sweep) / (1.5 * DEG)));
+        for (var i = 0; i <= m; i++) push(ept(s.e, s.a0 + sweep * i / m));
+      } else { push(s.p0); push(s.p1); }
+      var nx = j < segs.length - 1 ? segs[j + 1] : (closed ? segs[0] : null);
+      if (!nx) continue;
+      var din = segTangent(s, true), dout = segTangent(nx, false);
+      var dot = Math.max(-1, Math.min(1, din[0] * dout[0] + din[1] * dout[1]));
+      if (Math.acos(dot) > 1.5 * DEG) corners.push({ i: j < segs.length - 1 ? pts.length - 1 : 0, k: s.k, phi: Math.acos(dot) });
+    }
+    if (closed && pts.length > 1) {
+      var a = pts[0], b = pts[pts.length - 1];
+      if (Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) < 1e-7) pts.pop();
+    }
+    corners.sort(function (p, q) { return p.i - q.i; });
+    return { pts: pts, corners: corners };
+  }
+
+  // Round the corners of a polyline. Right-angle and open corners get radius
+  // `round`; sharper ones get a smaller radius chosen so the tip never pulls
+  // back further than a right-angle corner does, which keeps A, V, M, N crisp.
+  function fillet(pts, corners, round, closed) {
+    var i, anchors = [];
+    if (closed) {
+      if (corners.length && corners[0].i === 0) {          // never start on a corner
+        var mid = [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2];
+        pts = [mid].concat(pts.slice(1), [pts[0]]);
+        corners = corners.map(function (c) { return { i: c.i === 0 ? pts.length - 1 : c.i, k: c.k, phi: c.phi }; });
+        corners.sort(function (a, b) { return a.i - b.i; });
+      }
+      pts = pts.concat([pts[0]]);
+    }
+    var n = pts.length, S = [0];
+    for (i = 1; i < n; i++) S.push(S[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    function at(s, before) {
+      var j = 1;
+      while (j < n - 1 && (before ? S[j] < s - 1e-12 : S[j] <= s + 1e-12)) j++;
+      var l = S[j] - S[j - 1] || 1, u = (s - S[j - 1]) / l;
+      var a = pts[j - 1], b = pts[j];
+      return { p: [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u], d: [(b[0] - a[0]) / l, (b[1] - a[1]) / l] };
+    }
+    var out = [];
+    function push(p) {
+      var q = out[out.length - 1];
+      if (!q || Math.abs(q[0] - p[0]) + Math.abs(q[1] - p[1]) > 1e-7) out.push(p);
+    }
+    function copy(s0, s1) {
+      push(at(s0, false).p);
+      for (var j = 0; j < n; j++) if (S[j] > s0 + 1e-9 && S[j] < s1 - 1e-9) push(pts[j]);
+      push(at(s1, true).p);
+    }
+    var cursor = 0;
+    for (var c = 0; c < corners.length; c++) {
+      var cr = corners[c], sc = S[cr.i];
+      var before = sc - (c > 0 ? S[corners[c - 1].i] : 0), after = (c < corners.length - 1 ? S[corners[c + 1].i] : S[n - 1]) - sc;
+      var limIn = c > 0 ? before / 2 : before * (closed ? 1 : 0.9);
+      var limOut = c < corners.length - 1 ? after / 2 : after * (closed ? 1 : 0.9);
+      var theta = Math.PI - cr.phi, r = round * cr.k, t = 0;
+      if (r > 0) {
+        if (theta < Math.PI / 2) r = Math.min(r, r * (Math.SQRT2 - 1) / (1 / Math.sin(theta / 2) - 1));
+        t = Math.min(r / Math.tan(theta / 2), limIn, limOut);
+      }
+      if (t < 1e-4) { copy(cursor, sc); anchors.push(out.length - 1); cursor = sc; continue; }
+      var A = at(sc - t, true), B = at(sc + t, false);
+      copy(cursor, sc - t);
+      var cross = A.d[0] * B.d[1] - A.d[1] * B.d[0], X = pts[cr.i];
+      if (Math.abs(cross) > 1e-6) {
+        var u = ((B.p[0] - A.p[0]) * B.d[1] - (B.p[1] - A.p[1]) * B.d[0]) / cross;
+        if (u > 0) X = [A.p[0] + A.d[0] * u, A.p[1] + A.d[1] * u];
+      }
+      var psi = Math.acos(Math.max(-1, Math.min(1, A.d[0] * B.d[0] + A.d[1] * B.d[1])));
+      var w = Math.cos(psi / 2), m = 2 * Math.ceil(psi / (8 * DEG)) + 1;
+      for (i = 1; i <= m; i++) {
+        var v = i / (m + 1), b0 = (1 - v) * (1 - v), b1 = 2 * v * (1 - v) * w, b2 = v * v, q = b0 + b1 + b2;
+        push([(b0 * A.p[0] + b1 * X[0] + b2 * B.p[0]) / q, (b0 * A.p[1] + b1 * X[1] + b2 * B.p[1]) / q]);
+        if (i === (m + 1) / 2) anchors.push(out.length - 1);
+      }
+      cursor = sc + t;
+    }
+    copy(cursor, S[n - 1]);
+    if (closed) out.pop();
+    return { pts: out, anchors: anchors, closed: closed };
+  }
+
+  // Evenly spaced points by arc length, never more than `step` apart. Corner
+  // tips (anchors) are always kept, so spacing is even between corners.
+  function resample(st, step) {
+    var P = st.closed ? st.pts.concat([st.pts[0]]) : st.pts, last = P.length - 1;
+    var bounds = [0].concat(st.anchors.filter(function (a) { return a > 0 && a < last; }), [last]), res = [];
+    for (var b = 0; b < bounds.length - 1; b++) {
+      var i0 = bounds[b], i1 = bounds[b + 1], S = [0], i;
+      for (i = i0 + 1; i <= i1; i++) S.push(S[S.length - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
+      var len = S[S.length - 1];
+      if (len < 1e-9) continue;
+      var cnt = Math.max(1, Math.ceil(len / step - 1e-9)), j = 1;
+      for (i = 0; i < cnt; i++) {
+        var s = len * i / cnt;
+        while (j < S.length - 1 && S[j] < s) j++;
+        var u = (s - S[j - 1]) / (S[j] - S[j - 1] || 1), a = P[i0 + j - 1], c = P[i0 + j];
+        res.push([a[0] + (c[0] - a[0]) * u, a[1] + (c[1] - a[1]) * u]);
+      }
+    }
+    if (!st.closed) res.push(P[last].slice());
+    return res;
+  }
+
+  // ---------------------------------------------------------- glyph caches
+
+  var parsed = {}, built = {}, sampled = {}, profiles = {}, pairs = {};
+
+  function buildGlyph(ch, round) {
+    var key = ch + '|' + round;
+    if (built[key]) return built[key];
+    if (!parsed[ch]) parsed[ch] = parse(DEFS[ch]);
+    var strokes = parsed[ch].map(function (st) {
+      var f = flatten(segments(st), st.closed);
+      return fillet(f.pts, f.corners, round, st.closed);
+    });
+    // ink box comes from the unrounded outline so metrics do not move with `round`
+    var x0 = Infinity, x1 = -Infinity;
+    parsed[ch].forEach(function (st) {
+      flatten(segments(st), st.closed).pts.forEach(function (p) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; });
+    });
+    strokes.forEach(function (st) { st.pts.forEach(function (p) { p[0] -= x0; }); });
+    return (built[key] = { strokes: strokes, w: x1 - x0 });
+  }
+
+  function sampleGlyph(ch, round, step) {
+    var key = ch + '|' + round + '|' + step;
+    if (sampled[key]) return sampled[key];
+    var g = buildGlyph(ch, round);
+    return (sampled[key] = { w: g.w, strokes: g.strokes.map(function (st) { return { pts: resample(st, step), closed: st.closed }; }) });
+  }
+
+  // How far the ink sits in from the glyph's left and right edges, per height band.
+  function profile(ch) {
+    if (profiles[ch]) return profiles[ch];
+    var g = sampleGlyph(ch, FIT.round, 0.01), n = FIT.bands, L = [], R = [], i;
+    for (i = 0; i < n; i++) { L.push(Infinity); R.push(Infinity); }
+    g.strokes.forEach(function (st) {
+      st.pts.forEach(function (p) {
+        var y = Math.max(0, Math.min(1, p[1]));
+        for (i = 0; i < n; i++) {
+          if (Math.abs(y - i / (n - 1)) > FIT.band) continue;
+          if (p[0] < L[i]) L[i] = p[0];
+          if (g.w - p[0] < R[i]) R[i] = g.w - p[0];
+        }
+      });
+    });
+    return (profiles[ch] = { L: L, R: R });
+  }
+
+  // Gap between the ink boxes of glyph a and the glyph b that follows it.
+  // Open shapes (A V, L T, T .) are drawn together by averaging how deep the
+  // white space runs between the pair; a clearance oval around every point of
+  // the centre lines then stops anything getting closer than FIT.min sideways
+  // or twice that vertically.
+  function pairGap(a, b) {
+    var key = a + b;
+    if (pairs[key] != null) return pairs[key];
+    var A = profile(a).R, B = profile(b).L, sum = 0, i, j;
+    for (i = 0; i < FIT.bands; i++) sum += Math.min(A[i] + B[i], FIT.depth);
+    var d = FIT.target - sum / FIT.bands;
+    var ga = sampleGlyph(a, FIT.round, 0.02), gb = sampleGlyph(b, FIT.round, 0.02), pa = [], pb = [];
+    ga.strokes.forEach(function (st) { st.pts.forEach(function (p) { pa.push(p); }); });
+    gb.strokes.forEach(function (st) { st.pts.forEach(function (p) { pb.push(p); }); });
+    var m = FIT.min, my = FIT.min * 2;
+    for (i = 0; i < pa.length; i++) {
+      for (j = 0; j < pb.length; j++) {
+        var dy = (pa[i][1] - pb[j][1]) / my;
+        if (dy > -1 && dy < 1) {
+          var need = m * Math.sqrt(1 - dy * dy) - (ga.w - pa[i][0]) - pb[j][0];
+          if (need > d) d = need;
+        }
+      }
+    }
+    return (pairs[key] = d);
+  }
+
+  function glyphKey(c) {
+    if (ALIAS[c]) c = ALIAS[c];
+    c = c.toUpperCase();
+    return DEFS.hasOwnProperty(c) ? c : null;
+  }
+
+  // ------------------------------------------------------------------ API
+
+  function layout(text, opts) {
+    opts = opts || {};
+    text = String(text == null ? '' : text);
+    var size = opts.size != null ? opts.size : 1;
+    var spacing = opts.spacing != null ? opts.spacing : 0.18;
+    var lineGap = opts.lineGap != null ? opts.lineGap : 0.45;
+    var align = opts.align || 'center';
+    var round = Math.max(0, opts.round != null ? opts.round : 0.09);
+    var step = Math.max(1e-3, opts.step != null ? opts.step : 0.03);
+
+    // pass 1: place every character on its line, in cap heights
+    var lines = [], line = { items: [], width: 0 }, prev = null, x = 0, i;
+    lines.push(line);
+    var chars = [];
+    for (i = 0; i < text.length; i++) {
+      var raw = text[i];
+      if (raw === '\n') {
+        chars.push({ char: '\n', nl: true, line: lines.length - 1 });
+        line = { items: [], width: 0 }; lines.push(line); prev = null; x = 0;
+        continue;
+      }
+      var key = glyphKey(raw), w = key ? buildGlyph(key, round).w : FIT.space;
+      if (line.items.length) x += (key && prev ? pairGap(prev, key) : 0) + spacing;
+      var item = { char: key || ' ', key: key, x: x, w: w, line: lines.length - 1 };
+      chars.push(item); line.items.push(item);
+      x += w; line.width = x; prev = key;
+    }
+    var width = 0;
+    lines.forEach(function (l) { if (l.width > width) width = l.width; });
+    var height = lines.length + (lines.length - 1) * lineGap;
+
+    // pass 2: emit strokes
+    var strokes = [], glyphs = [];
+    for (i = 0; i < chars.length; i++) {
+      var c = chars[i];
+      var ln = lines[c.line];
+      var ox = align === 'left' ? 0 : align === 'right' ? -ln.width : -ln.width / 2;
+      var oy = height / 2 - 1 - c.line * (1 + lineGap);
+      if (c.nl) {
+        glyphs.push({ char: '\n', x: (ox + ln.width) * size, y: oy * size, w: 0, strokeIndexes: [] });
+        continue;
+      }
+      var rec = { char: c.char, x: (ox + c.x) * size, y: oy * size, w: c.w * size, strokeIndexes: [] };
+      if (c.key) {
+        var g = sampleGlyph(c.key, round, step);
+        for (var s = 0; s < g.strokes.length; s++) {
+          var src = g.strokes[s].pts, pts = new Array(src.length);
+          for (var p = 0; p < src.length; p++) pts[p] = [(ox + c.x + src[p][0]) * size, (oy + src[p][1]) * size];
+          rec.strokeIndexes.push(strokes.length);
+          strokes.push({ points: pts, closed: g.strokes[s].closed, glyph: i, char: c.char });
+        }
+      }
+      glyphs.push(rec);
+    }
+    return { strokes: strokes, width: width * size, height: height * size, glyphs: glyphs };
+  }
+
+  function length(stroke) {
+    var pts = stroke && stroke.points ? stroke.points : stroke, len = 0;
+    if (!pts || pts.length < 2) return 0;
+    for (var i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (stroke.closed) len += Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]);
+    return len;
+  }
+
+  var glyphs = { ' ': { d: '', w: FIT.space, strokes: 0 } };
+  Object.keys(DEFS).forEach(function (ch) {
+    var g = buildGlyph(ch, FIT.round);
+    glyphs[ch] = { d: DEFS[ch], w: Math.round(g.w * 1e4) / 1e4, strokes: g.strokes.length };
+  });
+
+  var STROKEFONT = { glyphs: glyphs, layout: layout, length: length };
+
+  root.STROKEFONT = STROKEFONT;
+  if (typeof module !== 'undefined' && module.exports) module.exports = STROKEFONT;
+})(typeof globalThis !== 'undefined' ? globalThis : typeof window !== 'undefined' ? window : this);
+
+</script>
+<script type="text/plain" id="lib-style">
+// "Shipyard" told in the Blueprint Build style. Classic script: needs THREE, K (lib/stage.js) and STROKEFONT.
+{
+  // ================================================================ content (change this block for a new take)
+  const TITLE = ['SHIPYARD', 'SELF-HOSTED PAAS'];
+  const BLOCK = ['DRG  SY-001', 'SCALE 1:500'];
+
+  // Word times from promo/out/words.json (faster-whisper on the Chatterbox take). Every move below reads these.
+  const W = {
+    side: 1.74, never: 3.60,
+    drew: 5.62, code: 6.84, live: 8.04, out: 8.66,
+    push: 10.26, reads: 11.64, builds: 12.26, launches: 12.94, address: 13.80, eight: 14.70,
+    visitors: 16.68, sleep: 18.24, no: 18.78, visitor: 20.30, wakes: 20.62, under: 21.12,
+    breaks: 23.22, ai: 24.06, bug: 26.08, fixes: 26.60, one: 27.18, click: 27.34,
+    yourSide: 28.28, laptop: 29.68, every: 30.58, liveEnd: 31.20,
+  };
+  const DURATION = 32.7;   // last word ends 31.66, plus about a second on the result
+
+  // BEATS: one per idea. start/end are the spoken line; `show` is what the picture does.
+  const BEATS = [
+    { id: 'hook', start: 0.35, end: 4.25, say: 'Every developer has a graveyard of side projects. Built on a weekend... and never shipped.',
+      show: 'Top view of the sheet: three unfinished, dashed hull sketches. SIDE PROJECTS is lettered as it is said; NEVER SHIPPED is stamped across them on "never".' },
+    { id: 'idea', start: 5.05, end: 9.41, say: 'So I drew a shipyard. Code goes in one end, and a live app comes out the other.',
+      show: 'The pen plots the yard: quay, water, build shed, crane, piers, lamps. The camera tips over and the yard rises out of its plan. CODE IN on "code"; one ship is drawn and rises with LIVE APP OUT on "live app", its lamp on "out".' },
+    { id: 'deploy', start: 10.11, end: 15.63, say: 'You push your code. Shipyard reads it, builds it, and launches it at its own address, in about eight seconds.',
+      show: 'A code crate pops onto the rails on "push" and rolls into the shed; a build bar fills on the shed wall; on "launches" a ship rises at berth 1; its lamp lights on "address"; note 1 OWN URL / LIVE IN 8 S, the 8 on "eight".' },
+    { id: 'sleep', start: 16.43, end: 21.93, say: 'No visitors? The app goes to sleep and uses no memory at all. The next visitor wakes it in under a second.',
+      show: 'Camera moves to berth 2. On "sleep" its lamp goes out and the ship sinks back into its flat plan: note 2 SLEEPS AT 0 MB. A dinghy (the visitor) glides in; on "wakes" the ship springs back up and the lamp relights: WAKES IN 0.8 S.' },
+    { id: 'heal', start: 22.73, end: 27.73, say: 'And when a build breaks, AI reads the logs and your code, finds the bug, and fixes it in one click.',
+      show: 'Camera moves to berth 3. A third ship rises but its cabin is knocked askew on "breaks"; a revision cloud and warning mark circle it. Note 3 AI FIX peels off on "AI", its leader lands on the cabin on "bug", the cabin snaps back on "fixes", lamp on "click": ONE CLICK.' },
+    { id: 'result', start: 28.63, end: 31.66, say: 'Your side projects. One laptop. Every one of them, live.',
+      show: 'Camera pulls back over the whole yard. On "laptop" the hatched section plane climbs and leaves real material; 1 LAPTOP. On "live" all three lamps flare: ALL LIVE. Hold on the lit, solid yard.' },
+  ];
+
+  // Times of every move, derived from the words above.
+  const per = 0.034;                                         // seconds per plotted letter
+  const T = {
+    hookLabel: W.side - 0.12, stamp: W.never - 0.05,
+    draw: { quay: [W.drew - 0.4, W.drew + 0.75], shed: [W.drew - 0.2, W.drew + 0.55], crane: [W.drew + 0.2, W.drew + 0.9], piers: [W.drew + 0.35, W.drew + 1.05], lamps: [W.drew + 0.6, W.drew + 1.15] },
+    lift: { shed: 6.85, crane: 7.0, piers: 7.12, lamps: 7.25 }, liftDur: 0.9,
+    codeIn: W.code - 0.12, liveOut: W.live - 0.12,
+    ship2Draw: [W.live - 0.55, W.live - 0.05], ship2Lift: W.live - 0.05, lamp2On: W.out,
+    crate: { pop: W.push - 0.12, move: [W.push + 0.05, W.reads - 0.25], gone: W.launches - 0.2 },
+    build: [W.reads - 0.05, W.launches - 0.12],
+    ship1Draw: [W.launches - 0.3, W.launches + 0.3], ship1Lift: W.launches, lamp1On: W.address,
+    note1: W.launches + 0.15,
+    sleep: W.sleep, sleepDur: 0.75, note2: W.sleep - 0.3,
+    dinghy: [W.visitor - 0.55, W.wakes], wake: W.wakes,
+    ship3Draw: [22.55, 23.0], ship3Lift: 22.75, brk: W.breaks,
+    note3: W.ai - 0.1, mark3: W.bug - 0.3, fix: W.fixes, lamp3On: W.click,
+    fill: [W.laptop, W.every + 0.45], note4: W.laptop - 0.15, flare: W.liveEnd,
+  };
+  T.lamp2Off = T.sleep; T.lamp2Back = T.wake + 0.12;
+
+  const INK = '#f1f6ff', PAPER = '#1f52ad';
+  const HEAVY = 3.6, LIGHT = 2.0, FINE = 1.2;   // line weights in pixels: outlines, construction and dimensions, grid
+
+  // ================================================================ the blueprint kit (from the reference style, unchanged in look)
+  function blueprintKit(S) {
+    const { THREE, K, scene } = S;
+    const U = {
+      uTime: { value: 0 }, uRes: { value: new THREE.Vector2(S.W, S.H) },
+      uLift: { value: new Array(12).fill(1) },
+      uInk: { value: new THREE.Color(INK) }, uInk2: { value: new THREE.Color(PAPER).multiplyScalar(0.55) },
+      uFill: { value: -10 }, uFillN: { value: new THREE.Vector3(0.22, 1, -0.16) },
+      uPool: { value: new THREE.Vector4(0, 0, 3, 9) },
+    };
+    const QUAD = new THREE.PlaneGeometry(1, 2).translate(0.5, 0, 0);
+
+    const LINE_VS = `
+      attribute vec3 aA, aB;
+      attribute vec4 aTime;
+      attribute vec4 aStyle;
+      attribute vec3 aKind;
+      uniform float uTime, uBias, uFlat, uWidth;
+      uniform vec2 uRes;
+      uniform float uLift[12];
+      varying float vAcross, vAlong, vAlpha, vW, vTip, vInk;
+      varying vec2 vDash;
+      varying vec3 vWorld;
+      void main() {
+        float lift = uFlat > 0.5 ? 0.0 : uLift[int(aKind.x + 0.5)];
+        vec3 a = aA, b = aB; a.y *= lift; b.y *= lift;
+        float p = clamp((uTime - aTime.x) / max(aTime.y, 1e-4), 0.0, 1.0);
+        p = 1.0 - (1.0 - p) * (1.0 - p);
+        vec3 h = mix(a, b, p);
+        vec4 wa = modelMatrix * vec4(a, 1.0), wh = modelMatrix * vec4(h, 1.0);
+        vec4 va = viewMatrix * wa, vh = viewMatrix * wh;
+        vec4 ca = projectionMatrix * va, ch = projectionMatrix * vh;
+        vec2 d = (ch.xy / ch.w - ca.xy / ca.w) * uRes * 0.5;
+        float L = length(d), u = position.x, v = position.y;
+        vec2 dir = L > 1e-4 ? d / L : vec2(1.0, 0.0), nrm = vec2(-dir.y, dir.x);
+        float w0 = aStyle.x * uWidth, w = w0 * mix(1.0, aStyle.z, u);
+        float ext = (u < 0.5 ? -aTime.z : aTime.w) * w0 * 0.5;
+        vec4 c = mix(ca, ch, u);
+        c.xy += (nrm * v * w * 0.5 + dir * ext) / (uRes * 0.5) * c.w;
+        vec4 vb = mix(va, vh, u); vb.xyz *= 1.0 - uBias;
+        vec4 cz = projectionMatrix * vb; c.z = cz.z / cz.w * c.w;
+        float wl = distance(wa.xyz, wh.xyz);
+        if (p <= 0.0 || aStyle.y <= 0.0 || wl < 1e-5) c = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_Position = c;
+        vAcross = v; vW = max(w, 0.6); vAlpha = aStyle.y; vInk = aStyle.w; vDash = aKind.yz;
+        vAlong = u * wl; vWorld = mix(wa.xyz, wh.xyz, u);
+        vTip = p < 1.0 ? (1.0 - u) * L : 1e4;
+      }`;
+    const LINE_FS = `
+      uniform vec3 uInk, uInk2, uFillN;
+      uniform float uHidden, uGhost, uOpacity, uFill, uTipGlow;
+      uniform vec4 uPool;
+      varying float vAcross, vAlong, vAlpha, vW, vTip, vInk;
+      varying vec2 vDash;
+      varying vec3 vWorld;
+      void main() {
+        float a = vAlpha * uOpacity * (1.0 - smoothstep(max(0.0, 1.0 - 1.4 / vW), 1.0, abs(vAcross)));
+        float period = vDash.x, style = vDash.y;
+        if (uHidden > 0.5) { period = 0.075; style = 1.0; }
+        if (period > 0.0) {
+          float f = fract(vAlong / period);
+          if (!(style < 1.5 ? f < 0.56 : (f < 0.56 || (f > 0.73 && f < 0.83)))) discard;
+        }
+        a *= mix(1.0, uGhost, smoothstep(0.0, 0.12, uFill - dot(uFillN, vWorld)));
+        vec3 col = mix(uInk, uInk2, vInk);
+        col *= 1.0 + uTipGlow * exp(-vTip / 6.0);
+        col *= mix(1.0, 0.25, smoothstep(uPool.z, uPool.w, length(vWorld.xz - uPool.xy)));
+        if (a < 0.004) discard;
+        gl_FragColor = vec4(col, a);
+      }`;
+
+    const rec = (a, b, p = {}) => Object.assign({ a, b }, p);
+    function ink(list, p = {}) {
+      const n = list.length, g = new THREE.InstancedBufferGeometry();
+      g.setIndex(QUAD.index); g.setAttribute('position', QUAD.attributes.position);
+      const A = new Float32Array(n * 3), B = new Float32Array(n * 3), Tm = new Float32Array(n * 4), St = new Float32Array(n * 4), Kd = new Float32Array(n * 3);
+      list.forEach((l, i) => {
+        A.set(l.a, i * 3); B.set(l.b, i * 3);
+        Tm.set([l.at == null ? -10 : l.at, l.dur == null ? 0.25 : l.dur, l.capA == null ? 1 : l.capA, l.capB == null ? 1 : l.capB], i * 4);
+        St.set([l.w || LIGHT, l.alpha == null ? 1 : l.alpha, l.taper == null ? 1 : l.taper, l.ink || 0], i * 4);
+        Kd.set([l.group || 0, l.dash || 0, l.dashStyle || 1], i * 3);
+      });
+      for (const [name, arr, size] of [['aA', A, 3], ['aB', B, 3], ['aTime', Tm, 4], ['aStyle', St, 4], ['aKind', Kd, 3]]) g.setAttribute(name, new THREE.InstancedBufferAttribute(arr, size));
+      g.instanceCount = n;
+      return inkMesh(g, p);
+    }
+    function inkMesh(g, p = {}) {
+      const mat = new THREE.ShaderMaterial({
+        uniforms: Object.assign({}, U, { uOpacity: { value: p.opacity == null ? 1 : p.opacity }, uGhost: { value: 1 }, uHidden: { value: p.hidden ? 1 : 0 }, uFlat: { value: p.flat ? 1 : 0 },
+          uBias: { value: p.bias == null ? 0.0022 : p.bias }, uWidth: { value: p.width || 1 }, uTipGlow: { value: p.tip == null ? 1.4 : p.tip } }),
+        vertexShader: LINE_VS, fragmentShader: LINE_FS, transparent: true, depthWrite: false, depthTest: !p.onTop,
+        depthFunc: p.hidden ? THREE.GreaterDepth : THREE.LessEqualDepth,
+      });
+      const mesh = new THREE.Mesh(g, mat); mesh.frustumCulled = false; mesh.renderOrder = p.order == null ? 4 : p.order;
+      (p.parent || scene).add(mesh);
+      return mesh;
+    }
+
+    function edgesOf(geo, angle = 25) {
+      const p = new THREE.EdgesGeometry(geo, angle).attributes.position, out = [];
+      for (let i = 0; i < p.count; i += 2) out.push(rec([p.getX(i), p.getY(i), p.getZ(i)], [p.getX(i + 1), p.getY(i + 1), p.getZ(i + 1)]));
+      return out;
+    }
+    function penOrder(list, t0, t1, dur = 0.28) {
+      if (!list.length) return list;
+      const d2 = (p, q) => (p[0] - q[0]) ** 2 + (p[2] - q[2]) ** 2 + 0.05 * (p[1] - q[1]) ** 2, left = list.slice(), out = [];
+      left.sort((p, q) => (p.a[0] + p.a[2]) - (q.a[0] + q.a[2]));
+      let cur = left.shift(); out.push(cur);
+      while (left.length) {
+        let bi = 0, bd = Infinity, flip = false;
+        for (let i = 0; i < left.length; i++) { const da = d2(cur.b, left[i].a), db = d2(cur.b, left[i].b); if (da < bd) { bd = da; bi = i; flip = false; } if (db < bd) { bd = db; bi = i; flip = true; } }
+        cur = left.splice(bi, 1)[0]; if (flip) [cur.a, cur.b] = [cur.b, cur.a]; out.push(cur);
+      }
+      const len = out.map((l) => 0.02 + Math.hypot(l.b[0] - l.a[0], l.b[2] - l.a[2])), total = len.reduce((s, x) => s + x, 0); let run = 0;
+      out.forEach((l, i) => { l.at = t0 + (t1 - t0 - dur) * run / total; l.dur = dur; run += len[i]; });
+      return out;
+    }
+
+    function letter(text, p = {}) {
+      const size = p.size || 0.1, sq = p.squeeze || 0.9, map = p.map || ((x, y) => [x, y, 0]), per = p.per == null ? 0.028 : p.per, out = [];
+      const lay = STROKEFONT.layout(text.replace(/°/g, ' '), { size, align: p.align || 'left', spacing: 0.2, step: p.step || 0.075 });
+      const seg = (x0, y0, x1, y1, at, capA, capB) => out.push(rec(map(x0 * sq, y0), map(x1 * sq, y1), { at, dur: per * 1.2, w: p.w || LIGHT, alpha: p.alpha, ink: p.ink, capA, capB }));
+      let n = 0;
+      lay.glyphs.forEach((gl, i) => {
+        const at = (p.at == null ? -10 : p.at) + n * per;
+        if (gl.strokeIndexes.length) n++;
+        gl.strokeIndexes.forEach((si) => {
+          const st = lay.strokes[si], pts = st.closed ? st.points.concat([st.points[0]]) : st.points, m = pts.length - 1;
+          for (let k = 0; k < m; k++) seg(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1], at + per * 0.9 * k / m, k === 0 && !st.closed ? 1 : 0.2, k === m - 1 && !st.closed ? 1 : 0.2);
+        });
+      });
+      out.width = lay.width * sq; out.end = (p.at == null ? -10 : p.at) + n * per + per * 1.2;
+      return out;
+    }
+    // when does the k-th inked glyph of `text` start, if the lettering starts at `at`? (lets a number land on its word)
+    const glyphTime = (text, idx, at, per = 0.028) => { let n = 0; for (let i = 0; i < idx; i++) if (/[A-Z0-9.,!?\-+:'\/&%#@=]/i.test(text[i])) n++; return at + n * per; };
+    const startFor = (text, idx, want, per = 0.028) => want - (glyphTime(text, idx, 0, per));
+
+    const add = (p, q, k = 1) => [p[0] + q[0] * k, p[1] + q[1] * k, p[2] + q[2] * k], sub = (p, q) => [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    const unit = (p) => { const l = Math.hypot(p[0], p[1], p[2]) || 1; return [p[0] / l, p[1] / l, p[2] / l]; };
+    const arrow = (tip, dir, p = {}) => rec(add(tip, dir, -(p.len || 0.075)), tip, { w: p.head || 11, taper: 0, capA: 0, capB: 0, at: p.at, dur: p.dur || 0.12 });
+    const cased = (list, extra = 3.6) => list.map((l) => Object.assign({}, l, { ink: 1, w: (l.w || LIGHT) + extra, alpha: 0.8 })).concat(list);
+
+    const FILL = { uFill: U.uFill, uFillN: U.uFillN, uCutA: { value: new THREE.Color('#dbe8ff') }, uCutB: { value: new THREE.Color(PAPER).multiplyScalar(0.8) }, uTint: { value: new THREE.Color('#5d97ff') }, uBand: { value: 0.16 } };
+    const CUT_VS = ['#include <common>', '#include <common>\nvarying vec3 vBW;', '#include <begin_vertex>', '#include <begin_vertex>\nvBW = (modelMatrix * vec4(transformed, 1.0)).xyz;'];
+    function buildable(mat) {
+      mat.side = THREE.DoubleSide;
+      mat.onBeforeCompile = (sh) => {
+        Object.assign(sh.uniforms, FILL);
+        sh.vertexShader = sh.vertexShader.replace(CUT_VS[0], CUT_VS[1]).replace(CUT_VS[2], CUT_VS[3]);
+        sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vBW; uniform float uFill, uBand; uniform vec3 uFillN, uCutA, uCutB, uTint;')
+          .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\nfloat bd = uFill - dot(uFillN, vBW); if (bd < 0.0) discard;')
+          .replace('#include <opaque_fragment>', `#include <opaque_fragment>
+            if (!gl_FrontFacing) {
+              vec3 rd = normalize(vBW - cameraPosition);
+              vec3 pc = cameraPosition + rd * (uFill - dot(uFillN, cameraPosition)) / dot(uFillN, rd);
+              float hs = abs(fract((pc.x + pc.z) / 0.034) - 0.5) * 2.0, aa = fwidth((pc.x + pc.z) / 0.034) * 2.0;
+              gl_FragColor.rgb = mix(uCutA, uCutB, smoothstep(0.62 - aa, 0.62 + aa, hs));
+            } else {
+              float l = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+              gl_FragColor.rgb = mix(uTint * (0.22 + 1.5 * l), gl_FragColor.rgb, smoothstep(0.0, uBand, bd));
+              gl_FragColor.rgb = mix(uCutA, gl_FragColor.rgb, smoothstep(0.004, 0.011, bd));
+            }`);
+      };
+      return mat;
+    }
+    const cutShadow = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide });
+    cutShadow.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, FILL);
+      sh.vertexShader = sh.vertexShader.replace(CUT_VS[0], CUT_VS[1]).replace(CUT_VS[2], CUT_VS[3]);
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vBW; uniform float uFill; uniform vec3 uFillN;')
+        .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\nif (uFill - dot(uFillN, vBW) < 0.0) discard;');
+    };
+    const depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false, transparent: true });
+
+    function sheet(o) {
+      const N = 512, grain = K.canvasTex(N, N, (ctx) => {
+        const r = K.rng(7), layer = (draw) => { const c = document.createElement('canvas'); c.width = c.height = N; const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, N, N); draw(x); return x.getImageData(0, 0, N, N).data; };
+        const wrap = (x, fn) => { for (const dx of [-N, 0, N]) for (const dy of [-N, 0, N]) { x.save(); x.translate(dx, dy); fn(); x.restore(); } };
+        const blot = layer((x) => { x.fillStyle = '#808080'; x.fillRect(0, 0, N, N); for (let i = 0; i < 420; i++) { const px = r() * N, py = r() * N, rad = r.range(6, 46), v = r() < 0.5 ? 255 : 0; const g = x.createRadialGradient(px, py, 0, px, py, rad); g.addColorStop(0, `rgba(${v},${v},${v},0.16)`); g.addColorStop(1, `rgba(${v},${v},${v},0)`); x.fillStyle = g; wrap(x, () => x.fillRect(px - rad, py - rad, rad * 2, rad * 2)); } });
+        const fibre = layer((x) => { x.lineCap = 'round'; for (let i = 0; i < 900; i++) { const px = r() * N, py = r() * N, a = r() * 6.28, l = r.range(4, 22), b = r.range(-0.5, 0.5); x.strokeStyle = `rgba(255,255,255,${r.range(0.15, 0.8)})`; x.lineWidth = r.range(0.5, 1.3); wrap(x, () => { x.beginPath(); x.moveTo(px, py); x.quadraticCurveTo(px + Math.cos(a + b) * l * 0.5, py + Math.sin(a + b) * l * 0.5, px + Math.cos(a) * l, py + Math.sin(a) * l); x.stroke(); }); } });
+        const img = ctx.createImageData(N, N);
+        for (let i = 0; i < N * N; i++) { img.data[i * 4] = 255 * r(); img.data[i * 4 + 1] = blot[i * 4]; img.data[i * 4 + 2] = fibre[i * 4]; img.data[i * 4 + 3] = 255; }
+        ctx.putImageData(img, 0, 0);
+      }, { data: true, repeat: [1, 1] });
+      const mat = new THREE.MeshStandardMaterial({ color: o.color, roughness: 0.86, metalness: 0 });
+      mat.onBeforeCompile = (sh) => {
+        Object.assign(sh.uniforms, { uGrain: { value: grain }, uFold: { value: new THREE.Vector4(...o.fold) }, uWear: { value: new THREE.Color(o.wear || '#7fa6ee') } });
+        sh.vertexShader = sh.vertexShader.replace(CUT_VS[0], CUT_VS[1]).replace(CUT_VS[2], CUT_VS[3]);
+        sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vBW; uniform sampler2D uGrain; uniform vec4 uFold; uniform vec3 uWear;')
+          .replace('#include <map_fragment>', `#include <map_fragment>
+            vec2 sp = vBW.xz;
+            vec3 g1 = texture2D(uGrain, sp * 1.9).rgb, g2 = texture2D(uGrain, sp * 0.21 + 0.31).rgb, g3 = texture2D(uGrain, sp * 0.045 + 0.7).rgb;
+            diffuseColor.rgb *= 1.0 + (g1.r - 0.5) * 0.20 + (g1.g - 0.5) * 0.22 + (g2.g - 0.5) * 0.34 + (g3.g - 0.5) * 0.5;
+            diffuseColor.rgb += vec3(0.035, 0.06, 0.10) * smoothstep(0.3, 0.9, g1.b);
+            vec2 fq = (sp - uFold.xy) / uFold.zw, fs = (fract(fq + 0.5) - 0.5) * uFold.zw;
+            float wear = max(1.0 - smoothstep(0.0, 0.008, abs(fs.x)), 1.0 - smoothstep(0.0, 0.008, abs(fs.y)));
+            wear = max(wear * (0.25 + 0.75 * smoothstep(0.25, 0.6, g2.r)), 0.35 * max(1.0 - smoothstep(0.0, 0.05, abs(fs.x)), 1.0 - smoothstep(0.0, 0.05, abs(fs.y))) * g2.g);
+            diffuseColor.rgb = mix(diffuseColor.rgb, uWear, wear * 0.6);`)
+          .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+            vec2 par = mod(floor(fq + 0.5), 2.0) * 2.0 - 1.0;
+            vec2 tilt = par * sign(fs) * exp(-abs(fs) / 0.11) * 0.2 + (g3.rb - 0.5) * 0.03;
+            normal = normalize((viewMatrix * vec4(normalize(vec3(tilt.x, 1.0, tilt.y)), 0.0)).xyz);`);
+      };
+      const [x0, z0, x1, z1] = o.rect, mesh = new THREE.Mesh(new THREE.PlaneGeometry(x1 - x0, z1 - z0).rotateX(-Math.PI / 2).translate((x0 + x1) / 2, 0, (z0 + z1) / 2), mat);
+      mesh.receiveShadow = true; scene.add(mesh);
+      return mesh;
+    }
+
+    return { U, rec, ink, inkMesh, edgesOf, penOrder, letter, glyphTime, startFor, dimension: null, arrow, cased, buildable, cutShadow, depthOnly, sheet, add, sub, unit };
+  }
+
+  const style = registerStyle({
+    id: 'shipyard-blueprint',
+    name: 'Blueprint Build: Shipyard',
+    family: 'Diagrams with depth',
+    topic: 'Shipyard, a self-hosted PaaS: push code, it builds and launches; idle apps sleep at 0 MB and wake in under a second; AI fixes broken builds',
+    duration: DURATION,
+    beats: BEATS, words: W, times: T,
+    fonts: [],
+    render: { samples: 28, shutter: 0.5, tone: 'neutral', exposure: 1.0, bloom: 0.3, bloomThreshold: 1.05, vignette: 0.34, grain: 0.016, fov: 20, near: 0.5, far: 120, background: '#070a12' },
+
+    build(S) {
+      const { THREE, K, scene, camera } = S;
+      const B = blueprintKit(S), { U, rec, ink, inkMesh, letter, arrow } = B;
+      const v3 = (p) => new THREE.Vector3(p[0], p[1], p[2]);
+
+      // ---------------------------------------------------------------- parts: a solid, its drawn edges, a lift group
+      const GROUPS = ['paper', 'shed', 'crane', 'piers', 'lamps', 'ship1', 'ship2', 'ship3', 'crate', 'dinghy', 'cabin3'], gid = (n) => GROUPS.indexOf(n);
+      const parts = [];
+      const part = (group, mat, geo, wire, m, w) => {
+        if (geo) geo.applyMatrix4(m);
+        wire.forEach((l) => { l.a = v3(l.a).applyMatrix4(m).toArray(); l.b = v3(l.b).applyMatrix4(m).toArray(); l.group = gid(group); l.w = l.w || w || HEAVY; });
+        parts.push({ group, mat, geo, wire });
+      };
+      const pose = (c, rot) => new THREE.Matrix4().compose(v3(c), new THREE.Quaternion().setFromEuler(new THREE.Euler(...(rot || [0, 0, 0]))), new THREE.Vector3(1, 1, 1));
+      const Y = new THREE.Vector3(0, 1, 0);
+      const box = (group, mat, c, s, o = {}) => part(group, mat, K.roundedBox(s[0], s[1], s[2], o.r == null ? 0.004 : o.r, 3), B.edgesOf(new THREE.BoxGeometry(s[0], s[1], s[2])), pose(c, o.rot), o.w);
+      const ring = (r, y, n = 24) => Array.from({ length: n }, (_, i) => rec([Math.cos(i / n * 6.2832) * r, y, Math.sin(i / n * 6.2832) * r], [Math.cos((i + 1) / n * 6.2832) * r, y, Math.sin((i + 1) / n * 6.2832) * r], { capA: 0.2, capB: 0.2 }));
+      const rod = (group, mat, a, b, r0, r1 = r0, o = {}) => {
+        const A = v3(a), Bv = v3(b), len = A.distanceTo(Bv);
+        const m = new THREE.Matrix4().compose(A.clone().add(Bv).multiplyScalar(0.5), new THREE.Quaternion().setFromUnitVectors(Y, Bv.clone().sub(A).normalize()), new THREE.Vector3(1, 1, 1));
+        const wire = ring(r0, -len / 2, o.n || 20).concat(ring(r1, len / 2, o.n || 20), [0, 1, 2, 3].map((k) => rec([Math.cos(k * 1.5708) * r0, -len / 2, Math.sin(k * 1.5708) * r0], [Math.cos(k * 1.5708) * r1, len / 2, Math.sin(k * 1.5708) * r1], { capA: 0, capB: 0 })));
+        part(group, mat, new THREE.CylinderGeometry(r1, r0, len, 32, 1), wire, m, o.w);
+      };
+      const ball = (group, mat, c, r, o = {}) => {
+        const g = ring(r, 0), turn = (l, f) => rec(f(l.a), f(l.b), { capA: 0.2, capB: 0.2 });
+        const wire = g.concat(g.map((l) => turn(l, (p) => [p[0], p[2], 0])), g.map((l) => turn(l, (p) => [0, p[2], p[0]])));
+        part(group, mat, new THREE.SphereGeometry(r, 32, 20), wire, new THREE.Matrix4().compose(v3(c), new THREE.Quaternion(), new THREE.Vector3(1, 1, 1)), o.w);
+      };
+      // a hull: plan outline (square stern to the north, pointed bow to the south) pulled up into a solid
+      const hullOutline = (L, Bm) => {
+        const pts = [], hz = L / 2, shoulder = hz - 0.34 * L;
+        pts.push([-Bm / 2, -hz], [Bm / 2, -hz], [Bm / 2, shoulder]);
+        for (let i = 1; i <= 10; i++) { const u = i / 10; pts.push([Bm / 2 * (1 - u * u), shoulder + (hz - shoulder) * Math.sin(u * Math.PI / 2)]); }
+        for (let i = 9; i >= 0; i--) { const u = i / 10; pts.push([-Bm / 2 * (1 - u * u), shoulder + (hz - shoulder) * Math.sin(u * Math.PI / 2)]); }
+        return pts;   // [x, z] in plan
+      };
+      const hullGeo = (L, Bm, H) => {
+        const s = new THREE.Shape(), pts = hullOutline(L, Bm);
+        s.moveTo(pts[0][0], -pts[0][1]); pts.slice(1).forEach((p) => s.lineTo(p[0], -p[1]));
+        return new THREE.ExtrudeGeometry(s, { depth: H, bevelEnabled: false }).rotateX(-Math.PI / 2);
+      };
+      const hull = (group, mat, c, L, Bm, H, w) => { const g = hullGeo(L, Bm, H); part(group, mat, g, B.edgesOf(g, 30), pose(c), w); };
+
+      // ---------------------------------------------------------------- materials (restrained, real)
+      const woodTex = (base, dark, seed) => K.canvasTex(512, 1024, (ctx, w, h) => {
+        const r = K.rng(seed); ctx.fillStyle = base; ctx.fillRect(0, 0, w, h);
+        for (let i = 0; i < 260; i++) { const x = r() * w, a = r.range(0.03, 0.16), wob = r.range(2, 14), ph = r() * 6; ctx.strokeStyle = r() < 0.75 ? `rgba(${dark},${a})` : `rgba(255,236,200,${a * 0.7})`; ctx.lineWidth = r.range(0.6, 3.2); ctx.beginPath(); for (let y = 0; y <= h; y += 24) ctx.lineTo(x + Math.sin(y / 170 + ph) * wob, y); ctx.stroke(); }
+      });
+      const std = (color, roughness, o = {}) => B.buildable(new THREE.MeshStandardMaterial(Object.assign({ color, roughness, metalness: 0 }, o)));
+      const MAT = {
+        oak: std('#ffffff', 0.55, { map: woodTex('#cda671', '120,78,36', 3) }),
+        steel: std('#e9e8e4', 0.42, { metalness: 0.15 }),
+        hullRed: std('#b4482a', 0.6),
+        wool: std('#bb5a31', 0.9),
+        graphite: std('#25282e', 0.5),
+        plaster: std('#ebe6dc', 0.72),
+        cream: std('#efe9dc', 0.5),
+        alu: std('#b4b8bf', 0.36, { metalness: 0.9 }),
+        slate: std('#4a5a6e', 0.55),
+        water: std('#173f86', 0.18, { metalness: 0.0 }),
+      };
+
+      // ---------------------------------------------------------------- the yard, in plan: x east, z south (toward the camera), metres-ish
+      const QZ = -0.15;                                  // quay edge; water lies south of it
+      const SX = [0.05, 0.72, 1.39];                     // ship centres (berths 1..3)
+      const PX = SX.map((x) => x - 0.2);                 // piers just west of each ship
+      const SHIP = { L: 0.62, B: 0.2, H: 0.085, z: 0.24 };
+      const SHED = { x: -1.05, z: -0.56, w: 0.5, d: 0.34, h: 0.2, ridge: 0.32 };
+
+      // build shed: walls, gable roof, a door on the east end, a window on the south wall
+      box('shed', MAT.plaster, [SHED.x, SHED.h / 2, SHED.z], [SHED.w, SHED.h, SHED.d]);
+      {
+        const s = new THREE.Shape(); s.moveTo(SHED.d / 2 + 0.03, SHED.h); s.lineTo(-SHED.d / 2 - 0.03, SHED.h); s.lineTo(0, SHED.ridge); s.closePath();
+        const g = new THREE.ExtrudeGeometry(s, { depth: SHED.w + 0.06, bevelEnabled: false }).rotateY(Math.PI / 2).translate(-(SHED.w + 0.06) / 2, 0, 0);
+        part('shed', MAT.slate, g, B.edgesOf(g, 20), pose([SHED.x, 0, SHED.z]));
+      }
+      const ex = SHED.x + SHED.w / 2 + 0.001, sz = SHED.z + SHED.d / 2 + 0.001;
+      part('shed', null, null, [[-0.08, 0], [-0.08, 0.13], [0.08, 0.13], [0.08, 0]].map((p, i, a) => i < 3 ? rec([ex, p[1], SHED.z + p[0]], [ex, a[i + 1][1], SHED.z + a[i + 1][0]], { w: LIGHT }) : null).filter(Boolean), new THREE.Matrix4());
+      const WIN = { x0: SHED.x - 0.17, x1: SHED.x + 0.17, y0: 0.085, y1: 0.15 };
+      part('shed', null, null, [[WIN.x0, WIN.y0, WIN.x1, WIN.y0], [WIN.x1, WIN.y0, WIN.x1, WIN.y1], [WIN.x1, WIN.y1, WIN.x0, WIN.y1], [WIN.x0, WIN.y1, WIN.x0, WIN.y0]].map((q) => rec([q[0], q[1], sz], [q[2], q[3], sz], { w: LIGHT })), new THREE.Matrix4());
+
+      // tower crane between the shed and berth 1
+      const CR = { x: -0.5, z: -0.42, h: 0.66 };
+      box('crane', MAT.wool, [CR.x, 0.02, CR.z], [0.12, 0.04, 0.12], { w: LIGHT });
+      box('crane', MAT.wool, [CR.x, CR.h / 2, CR.z], [0.045, CR.h, 0.045]);
+      box('crane', MAT.wool, [CR.x + 0.16, CR.h + 0.02, CR.z], [0.62, 0.035, 0.04]);
+      box('crane', MAT.graphite, [CR.x - 0.12, CR.h - 0.01, CR.z], [0.09, 0.07, 0.07], { w: LIGHT });
+      box('crane', MAT.graphite, [CR.x + 0.03, CR.h - 0.04, CR.z + 0.04], [0.06, 0.06, 0.05], { w: LIGHT });
+      rod('crane', MAT.alu, [CR.x + 0.4, CR.h, CR.z], [CR.x + 0.4, 0.3, CR.z], 0.004, 0.004, { w: FINE, n: 8 });
+      box('crane', MAT.graphite, [CR.x + 0.4, 0.29, CR.z], [0.035, 0.025, 0.035], { w: LIGHT });
+
+      // quay wall and three piers
+      box('piers', MAT.slate, [0, 0.025, QZ - 0.02], [3.3, 0.05, 0.04]);
+      PX.forEach((x) => box('piers', MAT.oak, [x, 0.03, (QZ + 0.52) / 2], [0.08, 0.025, 0.52 - QZ]));
+      PX.forEach((x) => [0.05, 0.27, 0.49].forEach((z) => rod('piers', MAT.graphite, [x - 0.035, 0, z], [x - 0.035, 0.03, z], 0.008, 0.008, { w: FINE, n: 8 })));
+
+      // a lamp post at the end of each pier, leaning over its berth
+      // a lantern post at the end of each pier: the bulb sits on top, so a lit lamp reads from any angle
+      const LAMP = PX.map((x) => ({ pole: [x, 0.04, 0.47], bulb: [x, 0.3, 0.47] }));
+      LAMP.forEach((l) => {
+        rod('lamps', MAT.cream, l.pole, [l.pole[0], 0.27, l.pole[2]], 0.008, 0.007, { w: LIGHT, n: 10 });
+        rod('lamps', MAT.graphite, [l.pole[0], 0.268, l.pole[2]], [l.pole[0], 0.276, l.pole[2]], 0.02, 0.02, { w: LIGHT, n: 14 });
+        rod('lamps', MAT.graphite, [l.pole[0], 0.327, l.pole[2]], [l.pole[0], 0.345, l.pole[2]], 0.032, 0.006, { w: LIGHT, n: 16 });
+      });
+
+      // the ships: hull, deck house, cargo. Ship 3's deck house is its own part (it gets knocked askew).
+      const shipParts = (name, cx, cargo, cabinGroup) => {
+        const z = SHIP.z, H = SHIP.H;
+        hull(name, name === 'ship3' ? MAT.hullRed : MAT.steel, [cx, 0, z], SHIP.L, SHIP.B, H);
+        box(name, MAT.oak, [cx, H + 0.004, z - 0.06], [SHIP.B - 0.03, 0.008, SHIP.L * 0.62], { w: FINE });
+        cargo.forEach((c, i) => box(name, c, [cx, H + 0.035, z + 0.02 + i * 0.1], [0.13, 0.055, 0.085], { w: LIGHT }));
+        return cabinGroup;
+      };
+      shipParts('ship1', SX[0], [MAT.wool, MAT.graphite]);
+      shipParts('ship2', SX[1], [MAT.graphite, MAT.wool, MAT.slate]);
+      shipParts('ship3', SX[2], [MAT.slate]);
+      const cabin = (name, cx, local) => {
+        const o = local ? [0, 0, 0] : [cx, SHIP.H, SHIP.z - 0.19];
+        box(name, MAT.plaster, [o[0], o[1] + 0.045, o[2]], [0.14, 0.09, 0.1]);
+        box(name, MAT.graphite, [o[0], o[1] + 0.098, o[2] + 0.005], [0.15, 0.012, 0.11], { w: LIGHT });
+        rod(name, MAT.graphite, [o[0] + 0.03, o[1] + 0.1, o[2] - 0.02], [o[0] + 0.03, o[1] + 0.16, o[2] - 0.02], 0.014, 0.012, { w: LIGHT, n: 12 });
+      };
+      cabin('ship1', SX[0]); cabin('ship2', SX[1]); cabin('cabin3', 0, true);
+
+      // the code crate on its rails, and the visitor's dinghy (both modelled around their own origin)
+      box('crate', MAT.oak, [0, 0.04, 0], [0.08, 0.08, 0.08]);
+      part('crate', null, null, [rec([-0.04, 0.0, 0.041], [0.04, 0.08, 0.041], { w: FINE }), rec([0.04, 0.0, 0.041], [-0.04, 0.08, 0.041], { w: FINE })], new THREE.Matrix4());
+      hull('dinghy', MAT.wool, [0, 0, 0], 0.14, 0.06, 0.03, LIGHT);
+      box('dinghy', MAT.oak, [0, 0.032, 0.0], [0.05, 0.006, 0.02], { w: FINE });
+
+      // ---------------------------------------------------------------- lift groups: solids + depth shells, and their edges
+      const MOVERS = ['crate', 'dinghy', 'cabin3'];
+      const rig = {}, movers = {};
+      for (const name of GROUPS.slice(1)) {
+        if (MOVERS.includes(name)) { const g = new THREE.Group(), solids = new THREE.Group(); g.add(solids); scene.add(g); movers[name] = { g, solids }; }
+        else { rig[name] = new THREE.Group(); scene.add(rig[name]); }
+      }
+      for (const p of parts) {
+        if (!p.geo) continue;
+        const solid = new THREE.Mesh(p.geo, p.mat); solid.castShadow = solid.receiveShadow = true; solid.customDepthMaterial = B.cutShadow; solid.userData.solid = true;
+        const shell = new THREE.Mesh(p.geo, B.depthOnly); shell.renderOrder = 2;
+        (rig[p.group] || movers[p.group].solids).add(solid, shell);
+      }
+      // water: real material that only appears under the section plane
+      const water = new THREE.Mesh(new THREE.BoxGeometry(3.3, 0.01, 0.78).translate(0, 0.005, QZ + 0.39), MAT.water);
+      water.receiveShadow = true; water.userData.solid = true; rig.piers.add(water);
+
+      const DRAW = { shed: T.draw.shed, crane: T.draw.crane, piers: T.draw.piers, lamps: T.draw.lamps, ship1: T.ship1Draw, ship2: T.ship2Draw, ship3: T.ship3Draw, crate: [T.crate.pop, T.crate.pop + 0.25], dinghy: [T.dinghy[0], T.dinghy[0] + 0.3], cabin3: [T.ship3Draw[0] + 0.2, T.ship3Draw[1]] };
+      const edges = {};
+      for (const name of GROUPS.slice(1)) edges[name] = B.penOrder(parts.filter((p) => p.group === name).flatMap((p) => p.wire), DRAW[name][0], DRAW[name][1], name === 'crate' || name === 'dinghy' ? 0.12 : 0.28);
+      const staticEdges = GROUPS.slice(1).filter((n) => !MOVERS.includes(n)).flatMap((n) => edges[n]);
+      const wireMesh = ink(staticEdges, { order: 4 });
+      const hiddenMesh = inkMesh(wireMesh.geometry, { hidden: true, order: 3, opacity: 0.5, width: 0.62, tip: 0 });
+      const planMesh = inkMesh(wireMesh.geometry, { flat: true, order: 1, opacity: 0, bias: 0.006, width: 0.7, tip: 0 });
+      const moverInk = {};
+      for (const name of MOVERS) {
+        const w = ink(edges[name], { order: 4, parent: movers[name].g });
+        const h = inkMesh(w.geometry, { hidden: true, order: 3, opacity: 0.5, width: 0.62, tip: 0, parent: movers[name].g });
+        moverInk[name] = [w, h];
+      }
+      // the build bar on the shed's south wall fills while Shipyard "reads it, builds it"
+      const barY = [0.035, 0.06], barX = [SHED.x - 0.2, SHED.x + 0.2], NB = 12, bar = [];
+      bar.push(...[[barX[0], barY[0], barX[1], barY[0]], [barX[1], barY[0], barX[1], barY[1]], [barX[1], barY[1], barX[0], barY[1]], [barX[0], barY[1], barX[0], barY[0]]].map((q) => rec([q[0], q[1], sz + 0.002], [q[2], q[3], sz + 0.002], { w: FINE, at: T.build[0], dur: 0.2, group: gid('shed') })));
+      for (let i = 0; i < NB; i++) { const x = barX[0] + 0.012 + (barX[1] - barX[0] - 0.024) * (i + 0.5) / NB; bar.push(rec([x, barY[0] + 0.006, sz + 0.002], [x, barY[1] - 0.006, sz + 0.002], { w: 4.2, at: K.lerp(T.build[0] + 0.15, T.build[1] - 0.15, i / (NB - 1)), dur: 0.08, group: gid('shed') })); }
+      ink(bar, { order: 5 });
+
+      // ---------------------------------------------------------------- the sheet and everything printed on it
+      const EAST = 1.95, SOUTH = 1.1, BX = 1.87, BZ = 1.03;
+      B.sheet({ color: PAPER, rect: [-13, -14, EAST, SOUTH], fold: [EAST, SOUTH, 1.32, 1.33] });
+      const table = new THREE.Mesh(new THREE.PlaneGeometry(60, 60).rotateX(-Math.PI / 2).translate(0, -0.006, 0), new THREE.MeshStandardMaterial({ map: woodTex('#3a2414', '10,5,2', 9), roughness: 0.55 }));
+      table.material.map.repeat.set(6, 3); table.material.map.wrapS = table.material.map.wrapT = THREE.RepeatWrapping; table.receiveShadow = true; scene.add(table);
+      const edgeShade = (alongX) => { const t = K.canvasTex(64, 64, (ctx, w, h) => { const g = alongX ? ctx.createLinearGradient(0, 0, 0, h) : ctx.createLinearGradient(0, 0, w, 0); g.addColorStop(0, 'rgba(0,0,0,0.6)'); g.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, w, h); });
+        const m = new THREE.Mesh((alongX ? new THREE.PlaneGeometry(16, 0.07).translate(EAST - 8 + 0.07, -0.035, 0) : new THREE.PlaneGeometry(0.07, 16).translate(0.035, 8, 0)).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false }));
+        m.position.set(alongX ? 0 : EAST, -0.003, SOUTH); scene.add(m); };
+      edgeShade(true); edgeShade(false);
+
+      const onSheet = (x0, z0, rot = 0) => (x, y) => { const c = Math.cos(rot), s = Math.sin(rot); return [x0 + x * c - y * s, 0, z0 - (x * s + y * c)]; };
+      const print = [];
+      for (let x = BX - 0.25; x > -12; x -= 0.25) print.push(rec([x, 0, BZ], [x, 0, -13], { w: FINE, alpha: Math.abs(Math.round(x) - x) < 0.01 ? 0.36 : 0.16 }));
+      for (let z = BZ - 0.25; z > -13; z -= 0.25) print.push(rec([BX, 0, z], [-12, 0, z], { w: FINE, alpha: Math.abs(Math.round(z) - z) < 0.01 ? 0.36 : 0.16 }));
+      print.push(rec([BX, 0, -13], [BX, 0, BZ], { w: HEAVY }), rec([BX, 0, BZ], [-12, 0, BZ], { w: HEAVY }));
+      // title block in the corner of the border
+      const TB = [1.0, 0.71], RULE = 0.91, MID = 1.43, TITLE_Z = 0.775, TITLE_GAP = 0.105;
+      print.push(rec([TB[0], 0, BZ], [TB[0], 0, TB[1]], { w: HEAVY }), rec([TB[0], 0, TB[1]], [BX, 0, TB[1]], { w: HEAVY }), rec([TB[0], 0, RULE], [BX, 0, RULE]), rec([MID, 0, RULE], [MID, 0, BZ]));
+      TITLE.forEach((s, i) => { const want = BX - TB[0] - 0.11, size = Math.min(0.074, 0.074 * want / letter(s, { size: 0.074 }).width); print.push(...letter(s, { size, w: 4.0, map: onSheet(TB[0] + 0.055, TITLE_Z + i * TITLE_GAP) })); });
+      BLOCK.forEach((s, i) => print.push(...letter(s, { size: 0.03, w: 1.7, alpha: 0.9, step: 0.14, map: onSheet((i ? MID : TB[0]) + 0.045, (RULE + BZ) / 2 + 0.015) })));
+      const printMesh = ink(print, { order: 1, bias: 0.006 });
+
+      // the yard's own plan lines, plotted when the shipyard is drawn: quay, water, rails, the flow of code
+      const yard = [];
+      const W0 = -1.6, W1 = 1.68, WZ1 = 0.62;
+      yard.push(rec([W0, 0, QZ], [W1, 0, QZ], { w: HEAVY }), rec([W0, 0, QZ], [W0, 0, WZ1], { w: LIGHT }), rec([W0, 0, WZ1], [W1, 0, WZ1], { w: LIGHT }), rec([W1, 0, WZ1], [W1, 0, QZ], { w: LIGHT }));
+      { const r = K.rng(11); for (let z = QZ + 0.07; z < WZ1 - 0.03; z += 0.075) for (let x = W0 + 0.06 + r() * 0.1; x < W1 - 0.1; x += 0.2 + r() * 0.12) {
+        if (SX.some((s) => Math.abs(x + 0.04 - s) < 0.14 && z > 0) || PX.some((p) => Math.abs(x + 0.04 - p) < 0.08)) continue;
+        const n = 6; for (let k = 0; k < n; k++) { const x0 = x + k * 0.014, x1 = x0 + 0.014; yard.push(rec([x0, 0, z + Math.sin(k * 1.1) * 0.006], [x1, 0, z + Math.sin((k + 1) * 1.1) * 0.006], { w: FINE, alpha: 0.55, capA: 0.3, capB: 0.3 })); } } }
+      const RZ = SHED.z;                                           // rails into the shed's west end
+      yard.push(rec([-1.86, 0, RZ - 0.035], [SHED.x - SHED.w / 2, 0, RZ - 0.035], { w: LIGHT }), rec([-1.86, 0, RZ + 0.035], [SHED.x - SHED.w / 2, 0, RZ + 0.035], { w: LIGHT }));
+      for (let x = -1.83; x < SHED.x - SHED.w / 2; x += 0.045) yard.push(rec([x, 0, RZ - 0.05], [x, 0, RZ + 0.05], { w: FINE, alpha: 0.7 }));
+      B.penOrder(yard, T.draw.quay[0], T.draw.quay[1], 0.22);
+      // CODE IN, on the rails, and LIVE APP OUT, along the quay toward the berths
+      const ann = [];
+      ann.push(rec([-1.84, 0, RZ + 0.13], [-1.4, 0, RZ + 0.13], { w: 2.6, at: T.codeIn, dur: 0.3, capA: 0 }), arrow([-1.36, 0, RZ + 0.13], [1, 0, 0], { at: T.codeIn + 0.25 }));
+      ann.push(...letter('CODE IN', { size: 0.072, w: 3.4, at: T.codeIn, per, map: onSheet(-1.84, RZ + 0.255) }));
+      ann.push(rec([SHED.x + 0.3, 0, QZ - 0.07], [SX[1] + 0.05, 0, QZ - 0.07], { w: 2.6, dash: 0.07, at: T.liveOut, dur: 0.5, capA: 0 }), arrow([SX[1] + 0.09, 0, QZ - 0.07], [1, 0, 0], { at: T.liveOut + 0.45 }));
+      ann.push(...letter('LIVE APP OUT', { size: 0.072, w: 3.4, at: T.liveOut + 0.05, per, map: onSheet(-0.3, QZ - 0.17) }));
+      ink(yard.concat(ann), { order: 1, bias: 0.006 });
+
+      // the graveyard: three hull plans begun and abandoned, dashed; and the stamp across them
+      const sketches = SX.map((cx, i) => {
+        const pts = hullOutline(SHIP.L * 1.02, SHIP.B * 1.08).map(([x, z]) => [cx + x, 0, SHIP.z + z]), keep = [0.62, 0.45, 0.78][i], segs = [];
+        const n = Math.floor(pts.length * keep);
+        for (let k = 0; k < n; k++) segs.push(rec(pts[k], pts[(k + 1) % pts.length], { w: LIGHT, dash: 0.05, alpha: 0.85 }));
+        segs.push(rec([cx - 0.06, 0, SHIP.z - 0.1], [cx + 0.05, 0, SHIP.z - 0.1], { w: FINE, alpha: 0.6 }), rec([cx - 0.06, 0, SHIP.z - 0.03], [cx + 0.02, 0, SHIP.z - 0.03], { w: FINE, alpha: 0.6 }));
+        return ink(segs, { order: 1, bias: 0.006, tip: 0 });
+      });
+      const hook = letter('SIDE PROJECTS', { size: 0.085, w: 3.6, at: T.hookLabel, per, map: onSheet(-1.05, 0.3) });
+      const hookMesh = ink(hook, { order: 1, bias: 0.006 });
+      const stampLines = [], SA = -0.12, sc = [0.72, 0.33];
+      const st = letter('NEVER SHIPPED', { size: 0.12, w: 5.2, at: T.stamp, per: 0.004 }), sw = st.width;
+      const sMap = onSheet(sc[0] - sw / 2 * Math.cos(SA), sc[1] + sw / 2 * Math.sin(SA), SA);
+      st.forEach((l) => { const a = sMap(l.a[0], l.a[1]), b = sMap(l.b[0], l.b[1]); stampLines.push(Object.assign({}, l, { a, b, dur: 0.02 })); });
+      const fr = [[-0.06, -0.08], [sw + 0.06, -0.08], [sw + 0.06, 0.2], [-0.06, 0.2]];
+      fr.forEach((p, i) => { const q = fr[(i + 1) % 4]; stampLines.push(rec(sMap(p[0], p[1]), sMap(q[0], q[1]), { w: 5.2, at: T.stamp, dur: 0.02 })); });
+      const stampMesh = ink(stampLines, { order: 2, bias: 0.006, tip: 0 });
+
+      // ship 3's failure: a revision cloud round the deck house, and a warning triangle with a !
+      const cloud = [], CC = [SX[2], SHIP.z - 0.19], CR3 = [0.17, 0.13];
+      for (let k = 0; k < 14; k++) {
+        const a0 = k / 14 * 6.2832, a1 = (k + 1) / 14 * 6.2832, p0 = [CC[0] + Math.cos(a0) * CR3[0], CC[1] + Math.sin(a0) * CR3[1]], p1 = [CC[0] + Math.cos(a1) * CR3[0], CC[1] + Math.sin(a1) * CR3[1]];
+        const m = [(p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2], o = [Math.cos((a0 + a1) / 2) * 0.035, Math.sin((a0 + a1) / 2) * 0.035];
+        for (let j = 0; j < 6; j++) { const u0 = j / 6, u1 = (j + 1) / 6, P = (u) => { const b = 4 * u * (1 - u); return [p0[0] + (p1[0] - p0[0]) * u + o[0] * b, 0.004, p0[1] + (p1[1] - p0[1]) * u + o[1] * b]; }; cloud.push(rec(P(u0), P(u1), { w: 3.0, at: T.brk + 0.1 + k * 0.03, dur: 0.05, capA: 0.3, capB: 0.3 })); }
+      }
+      const TRI = [SX[2] + 0.27, -0.05], ts = 0.13;
+      [[0, ts * 0.87], [ts / 2, 0], [-ts / 2, 0]].forEach((p, i, a) => { const q = a[(i + 1) % 3]; cloud.push(rec([TRI[0] + p[0], 0.004, TRI[1] - p[1]], [TRI[0] + q[0], 0.004, TRI[1] - q[1]], { w: 3.0, at: T.brk + 0.4, dur: 0.12 })); });
+      cloud.push(...letter('!', { size: 0.06, w: 3.4, at: T.brk + 0.5, map: onSheet(TRI[0] - 0.004, TRI[1] - 0.012) }));
+      const cloudMesh = ink(cloud, { order: 5, bias: 0.006 });
+
+      // ---------------------------------------------------------------- the notes: a numbered balloon and lettering that peel off the sheet
+      // A note appears just before its beat, flies up to face the lens, and is cleared away when its beat is over.
+      const FLAT = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0)), flyers = [];
+      const NS = 0.09, RB = 0.085;
+      const note = (num, lines, lineAt, home, away, at, pulse, retire, lead) => {
+        const txt = [];
+        if (num) txt.push(...letter(String(num), { size: 0.095, w: 4.8, ink: 1, align: 'center', at: at - 0.3, per: 0.02 }));
+        lines.forEach((s, k) => txt.push(...letter(s, { size: NS, squeeze: 0.84, w: 4.2, at: lineAt[k], per, map: (x, y) => [(num ? RB + 0.05 : 0) + x, y + (0.5 - k) * NS * 1.6 + (lines.length === 1 ? -NS * 0.8 : 0), 0] })));
+        const g = new THREE.Group(); scene.add(g);
+        const words = ink(txt, { parent: g, order: 8, onTop: true });
+        let disc = null;
+        if (num) { disc = new THREE.Mesh(new THREE.CircleGeometry(RB, 48), new THREE.MeshBasicMaterial({ color: new THREE.Color(INK), depthTest: false, transparent: true })); disc.renderOrder = 7; g.add(disc); }
+        // the leader tying the note to its subject
+        let leadMesh = null;
+        if (lead) { const d = B.unit(B.sub(lead.to, away)); leadMesh = ink(B.cased([rec(away, lead.to, { at: lead.at, dur: 0.3, capA: 0 }), arrow(lead.to, d, { at: lead.at + 0.24, len: 0.06, head: 9 })]), { order: 6, onTop: true }); }
+        flyers.push({ g, words, disc, leadMesh, home: v3(home), away: v3(away), at, dur: 0.8, pulse, retire: retire == null ? 1e6 : retire });
+      };
+      // 1  beside berth 1: OWN URL / LIVE IN 8 S, the 8 landing on "eight"
+      const L1 = 'LIVE IN 8 S';
+      note(1, ['OWN URL', L1], [W.address - 0.1, B.startFor(L1, L1.indexOf('8'), W.eight - 0.08, per)], [0.3, 0.004, 0.84], [0.32, 0.5, 0.02], T.note1, W.address, W.visitors - 0.55,
+        { to: [SX[0] + 0.02, SHIP.H + 0.12, SHIP.z - 0.19], at: W.address - 0.15 });
+      // 2  beside berth 2: SLEEPS AT 0 MB (0 on "no") / WAKES IN 0.8 S (0.8 on "under")
+      const L2a = 'SLEEPS AT 0 MB', L2b = 'WAKES IN 0.8 S';
+      note(2, [L2a, L2b], [B.startFor(L2a, L2a.indexOf('0'), W.no - 0.05, per), B.startFor(L2b, L2b.indexOf('0'), W.under - 0.05, per)], [0.95, 0.004, 0.84], [0.98, 0.52, -0.05], T.note2, W.sleep, 22.35,
+        { to: [SX[1] + 0.04, 0.04, SHIP.z - 0.02], at: W.sleep + 0.1 });
+      // 3  above berth 2, pointing at ship 3's deck house: AI FIX / ONE CLICK (on "one click")
+      note(3, ['AI FIX', 'ONE CLICK'], [W.ai, W.one - 0.08], [0.3, 0.004, 0.84], [0.28, 0.56, -0.08], T.note3, W.bug, 27.95,
+        { to: [SX[2] - 0.06, SHIP.H + 0.12, SHIP.z - 0.19], at: T.mark3 });
+      // the result, over the whole yard
+      note(0, ['1 LAPTOP', 'ALL LIVE'], [W.laptop - 0.05, W.liveEnd - 0.12], [-0.75, 0.004, 0.84], [-1.62, 0.6, -0.25], T.note4, W.liveEnd);
+
+      // ---------------------------------------------------------------- light
+      K.env(S, { top: '#9aa6bd', horizon: '#7f8aa3', bottom: '#1c2c4d', intensity: 0.3, panels: [{ pos: [9, 9, -7], size: [9, 9], color: '#fff2df', power: 3.5 }, { pos: [-8, 5, 9], size: [8, 6], color: '#cfe0ff', power: 1.2 }] });
+      K.spot(S, { pos: [4.6, 8.6, -5.4], target: [0, 0.2, 0], color: '#fff3e2', power: 440, angle: 0.4, penumbra: 1, soft: 0.55, mapSize: 4096, near: 4, far: 30 });
+      K.spot(S, { pos: [-5, 6, 9], target: [0, 0.4, 0], color: '#dfe9ff', power: 60, angle: 0.5, penumbra: 1, shadow: false });
+      // the berth lamps: a glowing bulb and a warm pool of light on the sheet
+      const bulbs = LAMP.map((l) => {
+        const glow = new THREE.Mesh(new THREE.SphereGeometry(0.024, 20, 14), new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffd49a') }));
+        glow.position.set(...l.bulb); scene.add(glow);
+        const p = new THREE.PointLight('#ffc98a', 0, 1.6, 2); p.position.set(...l.bulb); scene.add(p);
+        return { glow, p, y: l.bulb[1] };
+      });
+      const shedGlow = new THREE.Mesh(new THREE.PlaneGeometry(WIN.x1 - WIN.x0 - 0.01, WIN.y1 - WIN.y0 - 0.01), new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffd49a') }));
+      shedGlow.position.set(SHED.x, (WIN.y0 + WIN.y1) / 2, sz + 0.001); scene.add(shedGlow);
+      const shedLight = new THREE.PointLight('#ffc98a', 0, 1.2, 2); shedLight.position.set(SHED.x, 0.12, sz + 0.12); scene.add(shedLight);
+
+      // ---------------------------------------------------------------- camera: one crane move. [target x, y, z, elevation, azimuth, frame height, lens]
+      const CAM = K.path([
+        [0, [0.25, 0, 0.3, 89.6, 0, 1.62, 0.085]],
+        [W.drew - 0.3, [0.22, 0, 0.27, 88.5, 0, 1.55, 0.086]],
+        [7.0, [-0.08, 0.05, 0.0, 70, 4, 2.25, 0.1]],
+        [9.0, [-0.32, 0.18, -0.12, 44, 9, 2.15, 0.13]],
+        [11.2, [-0.55, 0.2, -0.15, 36, 12, 1.75, 0.16]],
+        [14.6, [-0.2, 0.22, -0.02, 33, 13, 1.78, 0.17]],
+        [18.0, [0.8, 0.2, 0.04, 31, 12, 1.66, 0.18]],
+        [21.6, [0.84, 0.2, 0.06, 30, 12, 1.6, 0.18]],
+        [24.2, [0.84, 0.22, 0.04, 30, 11, 1.58, 0.18]],
+        [27.4, [0.86, 0.24, 0.04, 29, 12, 1.52, 0.18]],
+        [29.6, [0.12, 0.24, -0.05, 31, 15, 2.45, 0.17]],
+        [DURATION, [0.12, 0.24, -0.06, 29, 17, 2.3, 0.18]],
+      ]);
+      const RAD = Math.PI / 180;
+      const liftEase = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+      const rise = (t, at, dur = T.liftDur) => liftEase(K.seg(t, at, at + dur));
+      const on = (t, at, len = 0.25) => K.seg(t, at, at + len, K.ease.out);
+
+      const lift = {
+        shed: (t) => rise(t, T.lift.shed), crane: (t) => rise(t, T.lift.crane), piers: (t) => rise(t, T.lift.piers), lamps: (t) => rise(t, T.lift.lamps),
+        ship1: (t) => rise(t, T.ship1Lift, 0.8),
+        ship2: (t) => {
+          if (t < T.sleep) return rise(t, T.ship2Lift, 0.8);
+          if (t < T.wake) return 1 - liftEase(K.seg(t, T.sleep, T.sleep + T.sleepDur));
+          return K.clamp(K.spring(t - T.wake, 2.6, 0.42), 0, 1.25);
+        },
+        ship3: (t) => rise(t, T.ship3Lift, 0.5),
+        crate: (t) => K.ease.outBack(K.seg(t, T.crate.pop, T.crate.pop + 0.3)) * (1 - K.seg(t, T.crate.gone, T.crate.gone + 0.3)),
+        dinghy: (t) => K.ease.outBack(K.seg(t, T.dinghy[0], T.dinghy[0] + 0.3)),
+      };
+      lift.cabin3 = lift.ship3;
+      const lampLevel = [
+        (t) => on(t, T.lamp1On),
+        (t) => on(t, T.lamp2On) * (1 - K.seg(t, T.lamp2Off, T.lamp2Off + 0.35)) + (t > T.lamp2Back ? on(t, T.lamp2Back, 0.2) : 0),
+        (t) => on(t, T.lamp3On, 0.15),
+      ];
+
+      return {
+        update(t) {
+          U.uTime.value = t;
+          for (const name of GROUPS.slice(1)) {
+            const k = Math.max(1e-4, lift[name](t));
+            U.uLift.value[gid(name)] = k;
+            if (rig[name]) rig[name].scale.y = k; else movers[name].solids.scale.y = k;
+          }
+          // the crate rolls into the shed; the dinghy glides in to berth 2
+          movers.crate.g.position.set(K.lerp(-1.8, SHED.x - 0.08, K.seg(t, T.crate.move[0], T.crate.move[1], K.ease.inOut)), 0, RZ);
+          movers.dinghy.g.position.set(SX[1] + 0.17, 0, K.lerp(0.74, 0.32, K.seg(t, T.dinghy[0], T.dinghy[1], K.ease.out)));
+          movers.dinghy.g.rotation.y = 0.08 * Math.sin(K.seg(t, T.dinghy[0], T.dinghy[1]) * Math.PI);
+          // ship 3's deck house is knocked askew when the build breaks, and snaps back when it is fixed
+          const knock = (t < T.brk ? 0 : K.spring(t - T.brk, 3.2, 0.38)) * (t < T.fix ? 1 : 1 - K.clamp(K.spring(t - T.fix, 2.8, 0.55), 0, 1.2));
+          movers.cabin3.g.position.set(SX[2] + 0.075 * knock, SHIP.H * lift.ship3(t) + 0.02 * knock, SHIP.z - 0.19 + 0.03 * knock);
+          movers.cabin3.g.rotation.set(0.12 * knock, 0.55 * knock, -0.32 * knock);
+
+          // the section plane climbs through the yard, frame-snapped so the cut face stays crisp
+          const tf = Math.round(t * 30) / 30, f = K.seg(tf, T.fill[0], T.fill[1], (x) => x * x * (3 - 2 * x)), fill = K.lerp(-0.25, 0.95, f);
+          U.uFill.value = t < T.fill[0] ? -10 : fill;
+          const solidOn = t >= T.fill[0];
+          for (const g of [...Object.values(rig), ...Object.values(movers).map((m) => m.solids)]) g.children.forEach((m) => { if (m.userData.solid) m.visible = solidOn; });
+          planMesh.material.uniforms.uOpacity.value = 0.34 * K.seg(t, T.lift.shed, T.lift.shed + 0.25) * K.lerp(1, 0.55, f);
+          wireMesh.material.uniforms.uGhost.value = 0.34; hiddenMesh.material.uniforms.uGhost.value = 0.1;
+          for (const [w, h] of Object.values(moverInk)) { w.material.uniforms.uGhost.value = 0.34; h.material.uniforms.uGhost.value = 0.1; }
+          printMesh.material.uniforms.uOpacity.value = K.lerp(1, 0.6, K.seg(t, T.lift.shed, T.lift.shed + 1.5));
+
+          // the graveyard fades as the real ships are drawn over it; the stamp lifts away when the yard is drawn
+          [T.ship1Draw[0], T.ship2Draw[0], T.ship3Draw[0]].forEach((a, i) => { sketches[i].material.uniforms.uOpacity.value = 1 - K.seg(t, a, a + 0.5); });
+          stampMesh.material.uniforms.uOpacity.value = K.seg(t, T.stamp, T.stamp + 0.04) * (1 - K.seg(t, W.drew - 0.2, W.drew + 0.5));
+          hookMesh.material.uniforms.uOpacity.value = 1 - K.seg(t, W.drew, W.drew + 0.9);
+          cloudMesh.material.uniforms.uOpacity.value = 1 - K.seg(t, T.fix + 0.1, T.fix + 0.6);
+
+          // lamps: on when the app is live; all three flare on the last word
+          const flare = 1 + 0.9 * Math.exp(-Math.max(0, t - T.flare) * 2.2) * (t >= T.flare ? 1 : 0);
+          bulbs.forEach((b, i) => {
+            const k = K.clamp(lampLevel[i](t)) * (t >= T.flare ? flare : 1), lk = Math.max(1e-4, lift.lamps(t));
+            b.glow.visible = k > 0.01; b.glow.material.color.set('#ffd49a').multiplyScalar(0.4 + 5 * k);
+            b.glow.position.y = b.y * lk; b.p.position.y = b.y * lk; b.p.intensity = (0.11 + 0.14 * K.seg(t, T.fill[0], T.fill[1])) * k;
+          });
+          const build = K.seg(t, T.build[0], T.build[0] + 0.2) * (1 - K.seg(t, T.build[1], T.build[1] + 0.4));
+          const busy = build * (0.75 + 0.25 * Math.sin(t * 21) * Math.sin(t * 7.3));
+          shedGlow.visible = busy > 0.01; shedGlow.material.color.set('#ffd49a').multiplyScalar(0.3 + 3.5 * busy); shedGlow.position.y = (WIN.y0 + WIN.y1) / 2 * Math.max(1e-4, lift.shed(t));
+          shedLight.intensity = 0.08 * busy;
+
+          const [tx, ty, tz, el, az, H, lens] = CAM(t), e = Math.min(el, 89.6) * RAD, a = az * RAD, d = H / (2 * lens);
+          K.look(camera, [tx + d * Math.sin(a) * Math.cos(e), ty + d * Math.sin(e), tz + d * Math.cos(a) * Math.cos(e)], [tx, ty, tz], 2 * Math.atan(lens) / RAD);
+          camera.updateMatrixWorld();
+          for (const n of flyers) {
+            const k = K.smooth(n.at, n.at + n.dur, t), gone = K.seg(t, n.retire, n.retire + 0.35, K.ease.in), show = t >= n.at - 0.35 && gone < 1;
+            n.g.visible = show; if (n.leadMesh) n.leadMesh.visible = show;
+            if (!show) continue;
+            n.g.position.lerpVectors(n.home, n.away, k); n.g.quaternion.copy(FLAT).slerp(camera.quaternion, k);
+            n.g.scale.setScalar((1 + 0.1 * Math.sin(Math.PI * k) + 0.14 * Math.sin(Math.PI * K.seg(t, n.pulse, n.pulse + 0.4))) * (1 - 0.5 * gone));
+            const op = (1 - gone) * K.seg(t, n.at - 0.35, n.at - 0.1);
+            n.words.material.uniforms.uOpacity.value = op; if (n.disc) n.disc.material.opacity = op;
+            if (n.leadMesh) n.leadMesh.material.uniforms.uOpacity.value = 1 - gone;
+          }
+        },
+      };
+    },
+
+    sound(k) {
+      k.bed('room', 0, DURATION, { gain: 0.9 });
+      k.music('pad', 0, DURATION, { bpm: 60, chords: [['D3', 'A3', 'F#4', 'A4'], ['B2', 'F#3', 'D4', 'A4']], gain: 0.5 });
+      // hook: the lettering is plotted, then the stamp comes down on "never"
+      k.play('stroke', T.hookLabel, { dur: 0.5, material: 'pen', gain: 1.0, pan: -0.4, minor: true });
+      k.play('stamp', T.stamp, { gain: 0.9 });
+      // the shipyard is drawn: the plotter runs, a servo chirp between parts
+      for (const [name, [t0, t1]] of Object.entries(T.draw)) {
+        k.play('stroke', t0, { dur: t1 - t0, material: 'pen', gain: 1.0, pan: -0.2 });
+        k.withMinor(() => k.tone(t0, { f: [[0, 520], [0.09, 780]], type: 'triangle', dur: 0.1, gain: 0.05, pan: -0.2 }));
+      }
+      k.play('paper', W.drew - 0.3, { dur: 0.3, gain: 0.4, pan: 0.3 });
+      k.play('whoosh', T.lift.shed - 0.15, { gain: 0.35 });
+      Object.values(T.lift).forEach((t, i) => { k.play('click', t, { gain: 0.5, pan: -0.3 + i * 0.15 }); k.tone(t, { f: [[0, 196 * Math.pow(1.122, i)], [T.liftDur, 392 * Math.pow(1.122, i)]], type: 'sine', dur: T.liftDur, gain: 0.03, a: 0.35, verb: 0.3 }); });
+      k.play('stroke', T.codeIn, { dur: 0.35, material: 'pen', gain: 0.9, pan: -0.5, minor: true });
+      k.play('stroke', T.ship2Draw[0], { dur: 0.5, material: 'pen', gain: 1.0, pan: 0.2 });
+      k.play('stroke', T.liveOut, { dur: 0.5, material: 'pen', gain: 0.9, pan: 0.1, minor: true });
+      k.play('click', T.lamp2On, { gain: 0.8, pan: 0.2 }); k.play('ding', T.lamp2On + 0.03, { gain: 0.3, f: 'A5', pan: 0.2 });
+      // deploy: crate pops on, rolls in, the shed works, the ship launches, the lamp lights, the 8 lands
+      k.play('pop', T.crate.pop, { gain: 0.8, f: 480, pan: -0.6 });
+      k.play('roller', T.crate.move[0], { dur: T.crate.move[1] - T.crate.move[0], gain: 0.6, pan: -0.5 });
+      k.play('thud', T.crate.move[1] - 0.05, { gain: 0.35, pan: -0.5 });
+      k.withMinor(() => { for (let i = 0; i < 12; i++) k.play('tick', K_lerp(T.build[0] + 0.15, T.build[1] - 0.15, i / 11), { gain: 0.5, f: 3800 + i * 120, pan: -0.45 }); });
+      k.play('riser', T.ship1Lift - 0.3, { dur: 0.6, gain: 0.5 });
+      k.play('stroke', T.ship1Draw[0], { dur: 0.6, material: 'pen', gain: 1.0, pan: -0.1 });
+      k.play('click', T.lamp1On, { gain: 0.8, pan: -0.2 }); k.play('ding', T.lamp1On + 0.03, { gain: 0.32, f: 'C6', pan: -0.2 });
+      k.play('paper', T.note1, { dur: 0.3, gain: 0.5, pan: -0.3 }); k.play('pop', W.address - 0.15, { gain: 0.7, f: 560, pan: -0.2 });
+      k.play('tock', W.eight - 0.08, { gain: 0.7, f: 900, pan: -0.2 });
+      // sleep: the lamp goes out and the ship settles into its plan; the dinghy arrives; it springs back
+      k.play('paper', T.note2, { dur: 0.3, gain: 0.5, pan: 0.2 });
+      k.play('click', T.lamp2Off, { gain: 0.6, pan: 0.2 });
+      k.tone(T.sleep, { f: [[0, 392], [T.sleepDur, 147]], type: 'sine', dur: T.sleepDur + 0.2, gain: 0.07, a: 0.05, verb: 0.35 });
+      k.play('tock', W.no - 0.05, { gain: 0.6, f: 700, pan: 0.2 });
+      k.play('swish', T.dinghy[0], { dur: T.dinghy[1] - T.dinghy[0], gain: 0.7, pan: 0.35 });
+      k.play('jump', T.wake, { gain: 0.5 }); k.play('click', T.lamp2Back, { gain: 0.8, pan: 0.2 }); k.play('ding', T.lamp2Back + 0.03, { gain: 0.3, f: 'E6', pan: 0.2 });
+      k.play('tock', W.under - 0.05, { gain: 0.6, f: 900, pan: 0.2 });
+      // heal: the build breaks, the cloud is drawn, the AI note is tied on, the fix snaps in, the lamp lights
+      k.play('stroke', T.ship3Draw[0], { dur: 0.45, material: 'pen', gain: 1.0, pan: 0.5 });
+      k.play('error', T.brk, { gain: 0.8, pan: 0.5 }); k.play('glitch', T.brk + 0.02, { gain: 0.5, pan: 0.5 });
+      k.play('stroke', T.brk + 0.1, { dur: 0.5, material: 'pen', gain: 0.9, pan: 0.5, minor: true });
+      k.play('paper', T.note3, { dur: 0.3, gain: 0.5, pan: 0.4 });
+      k.play('stroke', T.mark3, { dur: 0.35, material: 'pen', gain: 0.9, pan: 0.4 }); k.play('pop', W.bug, { gain: 0.8, f: 650, pan: 0.45 });
+      k.play('tock', T.fix, { gain: 0.8, f: 760, pan: 0.5 }); k.play('erase', T.fix + 0.1, { dur: 0.5, gain: 0.5, pan: 0.5, minor: true });
+      k.play('click', T.lamp3On, { gain: 1.0, pan: 0.5 }); k.play('success', T.lamp3On + 0.04, { gain: 0.45, pan: 0.5 });
+      // result: the section plane climbs, everything becomes real; all lamps flare on "live"
+      k.play('whoosh', 27.9, { dur: 0.9, gain: 0.3 });
+      const [f0, f1] = T.fill, fd = f1 - f0;
+      k.noise(f0, { dur: fd, color: 'pink', filter: 'bandpass', f: [[0, 350], [fd, 2400]], q: 3.5, gain: 0.2, a: 0.35, verb: 0.25 });
+      k.tone(f0, { f: [[0, 98], [fd, 196]], type: 'triangle', dur: fd, gain: 0.08, a: 0.5 });
+      k.play('thud', f1 - 0.06, { gain: 0.25 });
+      k.play('sparkle', T.flare, { gain: 0.8, n: 8 }); k.play('ding', T.flare + 0.02, { gain: 0.45, f: 'D6' });
+      function K_lerp(a, b, u) { return a + (b - a) * u; }
+    },
+  });
+  window.SHIPYARD_STYLE = style;
+}
+
+</script>
+<script type="module">
+  import * as THREE from 'three';
+  window.THREE = THREE;
+  for (const id of ['stage', 'sound', 'strokefont', 'style']) {          // run the classic scripts now that THREE is global
+    const s = document.createElement('script'); s.textContent = document.getElementById('lib-' + id).textContent; document.head.appendChild(s);
+  }
+  const style = window.SHIPYARD_STYLE, DURATION = style.duration, FULL = style.render.samples, LIVE = 3;
+  const canvas = document.getElementById('c');
+  const S = await K.run(canvas, style, { samples: FULL });
+  window.S = S; window.DURATION = DURATION; window.seek = (t) => S.seek(t);
+  document.getElementById('loading').remove();
+
+  // fit the 1920x1080 canvas to the window
+  const stage = document.getElementById('stage');
+  const fit = () => { const r = stage.getBoundingClientRect(), k = Math.min(r.width / 1920, r.height / 1080); canvas.style.width = 1920 * k + 'px'; canvas.style.height = 1080 * k + 'px'; };
+  addEventListener('resize', fit); fit();
+
+  const $ = (id) => document.getElementById(id);
+  const playBtn = $('play'), scrub = $('scrub'), timeEl = $('time'), snd = $('snd'), loopEl = $('loop');
+  let playing = false, t = 0, last = 0, audio = null, stopSound = null, dirty = true;
+
+  const now = () => (audio ? audio.currentTime : t);
+  const startSound = () => { stopFx(); if (snd.checked && playing) stopSound = SOUND.live((k) => style.sound(k), now(), { voiceover: true }); };
+  const stopFx = () => { if (stopSound) { stopSound(); stopSound = null; } };
+  const show = (time) => { scrub.value = time / DURATION; timeEl.textContent = time.toFixed(2) + ' / ' + DURATION.toFixed(2); };
+
+  function play() {
+    if (now() >= DURATION - 0.01) setTime(0);
+    playing = true; playBtn.textContent = '❚❚'; last = performance.now();
+    if (audio) audio.play();
+    startSound();
+  }
+  function pause() {
+    playing = false; playBtn.textContent = '▶';
+    if (audio) audio.pause();
+    stopFx(); dirty = true;                       // re-render the paused frame at full quality
+  }
+  function setTime(x) {
+    x = Math.max(0, Math.min(DURATION, x));
+    if (audio) audio.currentTime = Math.min(x, audio.duration || x); else t = x;
+    stopFx(); if (playing) startSound();
+    dirty = true; show(x);
+  }
+
+  playBtn.onclick = () => (playing ? pause() : play());
+  addEventListener('keydown', (e) => { if (e.code === 'Space' && e.target.tagName !== 'INPUT') { e.preventDefault(); playBtn.click(); } });
+  scrub.oninput = () => setTime(scrub.value * DURATION);
+  snd.onchange = () => (snd.checked ? startSound() : stopFx());
+
+  // the voiceover: once loaded, the audio element is the clock
+  function loadAudio(file) {
+    const wasPlaying = playing; if (playing) pause();
+    if (audio) { audio.pause(); URL.revokeObjectURL(audio.src); }
+    audio = new Audio(URL.createObjectURL(file)); audio.preload = 'auto';
+    audio.addEventListener('loadedmetadata', () => { audio.currentTime = Math.min(t, audio.duration); dirty = true; if (wasPlaying) play(); });
+    $('vo').textContent = '♪ ' + file.name;
+  }
+  $('file').onchange = (e) => e.target.files[0] && loadAudio(e.target.files[0]);
+  const drop = $('drop');
+  addEventListener('dragover', (e) => { e.preventDefault(); drop.style.display = 'grid'; });
+  addEventListener('dragleave', (e) => { if (e.target === drop) drop.style.display = 'none'; });
+  addEventListener('drop', (e) => { e.preventDefault(); drop.style.display = 'none'; const f = [...e.dataTransfer.files].find((x) => x.type.startsWith('audio') || /\.(wav|mp3|m4a|ogg|flac)$/i.test(x.name)); if (f) loadAudio(f); });
+
+  function frame(ms) {
+    if (playing) {
+      if (audio) {
+        if (audio.ended || audio.currentTime >= DURATION) {
+          if (loopEl.checked) { audio.currentTime = 0; audio.play(); startSound(); } else pause();
+        }
+      } else {
+        t += (ms - last) / 1000;
+        if (t >= DURATION) { if (loopEl.checked) { t = 0; startSound(); } else { t = DURATION; pause(); } }
+      }
+      last = ms;
+      const x = Math.min(now(), DURATION);
+      S.seek(x, LIVE); show(x);
+    } else if (dirty) {
+      dirty = false; const x = Math.min(now(), DURATION);
+      S.seek(x, LIVE); show(x);
+      setTimeout(() => { if (!playing && !dirty) S.seek(Math.min(now(), DURATION)); }, 60);   // then the full-quality still
+    }
+    requestAnimationFrame(frame);
+  }
+  show(0); requestAnimationFrame(frame);
+  window.READY = true;
+</script>
+</body>
+</html>

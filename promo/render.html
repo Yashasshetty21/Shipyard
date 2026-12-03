@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Shipyard render</title>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js" } }</script>
+</head>
+<body style="margin:0;background:#000">
+<canvas id="c" width="1920" height="1080"></canvas>
+<script type="module">
+  window.addEventListener('error', (e) => { window.ERR = String(e.message || e); });
+  window.addEventListener('unhandledrejection', (e) => { window.ERR = String(e.reason && e.reason.stack || e.reason); });
+  import * as THREE from 'three';
+  window.THREE = THREE;
+  const load = (src) => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('could not load ' + src)); document.head.appendChild(s); });
+  await load('lib/stage.js'); await load('lib/sound.js'); await load('lib/strokefont.js'); await load('style.js');
+  const style = window.SHIPYARD_STYLE;
+  const samples = Number(new URLSearchParams(location.search).get('samples') || 16);
+  const canvas = document.getElementById('c');
+  const S = await K.run(canvas, style, { samples });
+  window.S = S; window.DURATION = style.duration; window.style = style;
+  window.seek = (t) => S.seek(t);
+  window.grab = (t, type = 'image/png', q) => { S.seek(t); return canvas.toDataURL(type, q); };
+  const gl = S.renderer.getContext(), dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  window.GPU = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'unknown';
+  window.READY = true;
+</script>
+</body>
+</html>

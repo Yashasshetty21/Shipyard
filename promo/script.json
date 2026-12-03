@@ -1,0 +1,11 @@
+{
+  "voice": { "exaggeration": 0.55, "cfg_weight": 0.45, "temperature": 0.7, "seed": 21 },
+  "lines": [
+    { "id": "hook",   "text": "Every developer has a graveyard of side projects. Built on a weekend... and never shipped.", "pause": 0.8 },
+    { "id": "idea",   "text": "So I drew a shipyard. Code goes in one end, and a live app comes out the other.", "pause": 0.7 },
+    { "id": "deploy", "text": "You push your code. Shipyard reads it, builds it, and launches it at its own address, in about eight seconds.", "pause": 0.8 },
+    { "id": "sleep",  "text": "No visitors? The app goes to sleep and uses no memory at all. The next visitor wakes it in under a second.", "pause": 0.8 },
+    { "id": "heal",   "text": "And when a build breaks, AI reads the logs and your code, finds the bug, and fixes it in one click.", "pause": 0.9 },
+    { "id": "result", "text": "Your side projects. One laptop. Every one of them, live.", "pause": 0.0 }
+  ]
+}
